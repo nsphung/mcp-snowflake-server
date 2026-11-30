@@ -453,6 +453,7 @@ async def _dispatch_tool_call(
     db: SnowflakeDB,
     allowed_tools: list[Tool],
     exclude_tools: list[str],
+    *,
     exclusion_config: dict[str, list[str]],
     allow_write: bool,
     write_detector: SQLWriteDetector,
@@ -495,6 +496,7 @@ def _register_handlers(
     tables_info: dict[str, object],
     allowed_tools: list[Tool],
     exclude_tools: list[str],
+    *,
     exclusion_config: dict[str, list[str]],
     allow_write: bool,
     write_detector: SQLWriteDetector,
@@ -545,11 +547,11 @@ def _register_handlers(
             db,
             allowed_tools,
             exclude_tools,
-            exclusion_config,
-            allow_write,
-            write_detector,
-            server,
-            exclude_json_results,
+            exclusion_config=exclusion_config,
+            allow_write=allow_write,
+            write_detector=write_detector,
+            server=server,
+            exclude_json_results=exclude_json_results,
         )
 
     @server.list_tools()
@@ -567,6 +569,7 @@ def _register_handlers(
         return tools
 
 
+# ruff: disable[PLR0917]
 async def main(
     allow_write: bool = False,
     connection_args: ConnectionConfig | None = None,
@@ -728,10 +731,10 @@ async def main(
         tables_info,
         allowed_tools,
         exclude_tools,
-        exclusion_config,
-        allow_write,
-        write_detector,
-        exclude_json_results,
+        exclusion_config=exclusion_config,
+        allow_write=allow_write,
+        write_detector=write_detector,
+        exclude_json_results=exclude_json_results,
     )
 
     # Start server
@@ -749,3 +752,6 @@ async def main(
                 ),
             ),
         )
+
+
+# ruff: enable[PLR0917]

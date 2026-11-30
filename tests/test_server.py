@@ -453,11 +453,11 @@ async def test_dispatch_tool_call_excluded_tool() -> None:
         db,
         [],
         ["read_query"],
-        {"databases": [], "schemas": [], "tables": []},
-        False,
-        SQLWriteDetector(),
-        MagicMock(),
-        False,
+        exclusion_config={"databases": [], "schemas": [], "tables": []},
+        allow_write=False,
+        write_detector=SQLWriteDetector(),
+        server=MagicMock(),
+        exclude_json_results=False,
     )
     assert "excluded" in _text(result[0])
 
@@ -471,11 +471,11 @@ async def test_dispatch_tool_call_unknown_tool_raises() -> None:
             db,
             [],
             [],
-            {"databases": [], "schemas": [], "tables": []},
-            False,
-            SQLWriteDetector(),
-            MagicMock(),
-            False,
+            exclusion_config={"databases": [], "schemas": [], "tables": []},
+            allow_write=False,
+            write_detector=SQLWriteDetector(),
+            server=MagicMock(),
+            exclude_json_results=False,
         )
 
 
@@ -494,11 +494,11 @@ async def test_dispatch_tool_call_list_path_passes_exclusion() -> None:
         db,
         allowed_tools,
         [],
-        exclusion,
-        False,
-        SQLWriteDetector(),
-        MagicMock(),
-        True,
+        exclusion_config=exclusion,
+        allow_write=False,
+        write_detector=SQLWriteDetector(),
+        server=MagicMock(),
+        exclude_json_results=True,
     )
     assert handler.await_count == 1
     assert handler.await_args_list[0].kwargs["exclusion_config"] == exclusion
@@ -585,12 +585,14 @@ class _FakeServer:
 async def test_register_handlers_registers_and_executes_closures() -> None:
     fake_server = _FakeServer()
     db = SnowflakeDB({})
+    detector = SQLWriteDetector()
+    handler = AsyncMock(return_value=[types.TextContent(type="text", text="ok")])
     allowed_tools = [
         Tool(
             name="read_query",
             description="Run query",
             input_schema={"type": "object"},
-            handler=AsyncMock(return_value=[types.TextContent(type="text", text="ok")]),
+            handler=handler,
         )
     ]
     _register_handlers(
@@ -599,10 +601,10 @@ async def test_register_handlers_registers_and_executes_closures() -> None:
         {"ORDERS": {"TABLE_NAME": "ORDERS", "COLUMNS": {}}},
         allowed_tools,
         [],
-        {"databases": [], "schemas": [], "tables": []},
-        False,
-        SQLWriteDetector(),
-        False,
+        exclusion_config={"databases": [], "schemas": [], "tables": []},
+        allow_write=False,
+        write_detector=detector,
+        exclude_json_results=False,
     )
 
     assert fake_server._list_resources is not None
@@ -625,6 +627,14 @@ async def test_register_handlers_registers_and_executes_closures() -> None:
         )("missing", None)
     tools = await cast(Callable[[], Awaitable[list[types.Tool]]], fake_server._list_tools)()
     assert any(t.name == "read_query" for t in tools)
+    result = await cast(
+        Callable[[str, dict[str, str] | None], Awaitable[list[types.TextContent]]],
+        fake_server._call_tool,
+    )("read_query", {"query": "SELECT 1"})
+    assert result[0].text == "ok"
+    handler.assert_awaited_once_with(
+        {"query": "SELECT 1"}, db, detector, False, fake_server, exclude_json_results=False
+    )
     error_result = await cast(
         Callable[[str, dict[str, str] | None], Awaitable[list[types.TextContent]]],
         fake_server._call_tool,
