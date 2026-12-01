@@ -248,6 +248,43 @@ async def test_read_query_blocks_write() -> None:
         await handle_read_query({"query": "INSERT INTO foo VALUES (1)"}, db, detector)
 
 
+async def test_read_query_blocks_grant() -> None:
+    db = MagicMock(spec=SnowflakeDB)
+    db.execute_query = AsyncMock()
+    detector = SQLWriteDetector()
+    with pytest.raises(ValueError, match="write operations"):
+        await handle_read_query(
+            {"query": "GRANT SELECT ON TABLE secret TO ROLE analyst"}, db, detector
+        )
+    db.execute_query.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "COPY INTO t FROM @mystage",
+        "REMOVE @mystage",
+        "SELECT SYSTEM$CANCEL_QUERY('query-id')",
+        "SELECT unknown_udf(1)",
+        "SELECT 1; USE ROLE ACCOUNTADMIN",
+    ],
+)
+async def test_read_query_rejects_unsupported_sql_without_execution(query: str) -> None:
+    db = MagicMock(spec=SnowflakeDB)
+    db.execute_query = AsyncMock()
+    with pytest.raises(ValueError, match="single SELECT"):
+        await handle_read_query({"query": query}, db, SQLWriteDetector())
+    db.execute_query.assert_not_called()
+
+
+async def test_read_query_forwards_json_path_unchanged() -> None:
+    db = MagicMock(spec=SnowflakeDB)
+    db.execute_query = AsyncMock(return_value=([{"RESULT": 1}], "data-id"))
+    query = "SELECT v:use FROM t"
+    await handle_read_query({"query": query}, db, SQLWriteDetector())
+    db.execute_query.assert_awaited_once_with(query)
+
+
 async def test_read_query_missing_arg_raises() -> None:
     db = MagicMock(spec=SnowflakeDB)
     detector = SQLWriteDetector()

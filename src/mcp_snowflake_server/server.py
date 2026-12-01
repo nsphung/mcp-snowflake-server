@@ -275,8 +275,11 @@ async def handle_read_query(
     if not arguments or "query" not in arguments:
         raise ValueError("Missing query argument")
 
-    if write_detector.analyze_query(arguments["query"])["contains_write"]:
-        raise ValueError("Calls to read_query should not contain write operations")
+    if not write_detector.is_allowed_read_query(arguments["query"]):
+        raise ValueError(
+            "Calls to read_query must be a single SELECT without write operations "
+            "or unsupported functions"
+        )
 
     data, data_id = await db.execute_query(arguments["query"])
 

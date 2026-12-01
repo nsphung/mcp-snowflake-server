@@ -27,7 +27,7 @@ A [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server / MCP 
 
 - Multiple authentication methods: password, key-pair, external browser, OAuth 2.0 (client credentials & bearer token), TOML connection files
 - TOML multi-connection config — manage `production`, `staging`, and `development` environments in one file
-- Write-safety guard — write operations are disabled by default and must be explicitly enabled
+- Write tools are disabled by default; `read_query` applies a conservative SQL filter
 - Exclusion patterns — filter out databases, schemas, or tables from discovery
 - `--exclude-json-results` flag — reduces LLM context window usage
 - Selective tool exclusion via `--exclude_tools`
@@ -173,6 +173,23 @@ Add to your MCP client config (e.g. `opencode.jsonc`) with `.env` file (see [Aut
 | `write_query`  | Execute `INSERT`, `UPDATE`, or `DELETE` queries. **Input:** `query` (string). | `--allow_write` |
 | `create_table` | Execute `CREATE TABLE` statements. **Input:** `query` (string).               | `--allow_write` |
 
+`read_query` accepts one `SELECT` statement, including SELECT CTEs, and only the
+unqualified built-in functions listed in `READ_FUNCTIONS` in
+[`write_detector.py`](./src/mcp_snowflake_server/write_detector.py). Unknown,
+qualified, quoted, and dynamically resolved function calls are rejected, as are
+sequence `NEXTVAL` references. This policy also applies when `--allow_write` is set.
+Some legitimate queries and UDFs therefore require a different access path.
+
+**Security:** The SQL filter is defense in depth, not a security boundary or a
+guarantee that a SELECT has no side effects. `sqlparse` does not validate
+Snowflake SQL, and functions or views may execute behavior not visible in the
+query. Use a dedicated Snowflake identity with only the required read privileges;
+review all granted and secondary roles, function and view permissions, and stage
+access. Do not grant write or administrative privileges to a read-only identity.
+Snowflake can still permit users to cancel their own queries and consume compute.
+Before deployment, verify the identity's effective grants and active secondary
+roles in Snowflake, and test the policy with a dedicated least-privilege account.
+
 #### Schema Tools
 
 | Tool             | Description                                                              | Input                                   |
@@ -277,7 +294,7 @@ authenticator = "snowflake"
 warehouse = "COMPUTE_WH"
 database = "PROD_DB"
 schema = "PUBLIC"
-role = "ACCOUNTADMIN"
+role = "PROD_READ_ROLE"
 
 [development]
 account = "your_account"
@@ -293,7 +310,7 @@ account = "your_account"
 user = "reporting_user"
 authenticator = "snowflake_jwt"
 private_key_file = "/path/to/private_key.pem"
-private_key_file_pwd = "passphrase"  # Optional
+private_key_file_pwd = "passphrase" # Optional
 warehouse = "REPORTING_WH"
 database = "REPORTING_DB"
 schema = "REPORTS"
@@ -305,7 +322,7 @@ authenticator = "oauth_client_credentials"
 oauth_client_id = "your_client_id"
 oauth_client_secret = "your_client_secret"
 oauth_token_request_url = "https://your-idp.example.com/oauth/token"
-oauth_scope = "session:role:ANALYTICS_ROLE"  # Optional
+oauth_scope = "session:role:ANALYTICS_ROLE" # Optional
 warehouse = "ANALYTICS_WH"
 database = "ANALYTICS_DB"
 schema = "PUBLIC"
