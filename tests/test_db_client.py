@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import time
 from unittest.mock import MagicMock, patch
 
@@ -54,6 +55,33 @@ async def test_execute_query_multi_rows(
     assert rows[0]["DATABASE_NAME"] == "DB1"
 
 
+@pytest.mark.parametrize("failure_at", ["sql", "to_pandas"])
+async def test_execute_query_logs_and_reraises_original_error(
+    failure_at: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    db = SnowflakeDB({})
+    session = MagicMock()
+    db.session = session
+    db.auth_time = time.time()
+    error = RuntimeError("query failed")
+    if failure_at == "sql":
+        session.sql.side_effect = error
+    else:
+        session.sql.return_value.to_pandas.side_effect = error
+
+    with caplog.at_level(logging.ERROR, logger="mcp_snowflake_server"):
+        with pytest.raises(RuntimeError) as exc_info:
+            await db.execute_query("SELECT 1")
+
+    assert exc_info.value is error
+    session.sql.assert_called_once_with("SELECT 1")
+    assert any(
+        record.levelno == logging.ERROR
+        and record.message == 'Database error executing "SELECT 1": query failed'
+        for record in caplog.records
+    )
+
+
 async def test_execute_query_reauth_on_expiry(
     patched_sql: dict, snowpark_session: object, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -104,6 +132,22 @@ async def test_init_database_sets_session(
     assert db.session is not None
     assert db.auth_time > 0
     assert any("MY_WH" in c for c in sql_calls)
+
+
+async def test_init_database_without_warehouse() -> None:
+    db = SnowflakeDB({})
+    mock_builder = MagicMock()
+    mock_builder.configs.return_value = mock_builder
+    mock_session = mock_builder.create.return_value
+
+    with patch("mcp_snowflake_server.db_client.Session") as mock_session_cls:
+        mock_session_cls.builder = mock_builder
+        await db._init_database()
+
+    mock_builder.configs.assert_called_once_with({})
+    mock_session.sql.assert_not_called()
+    assert db.session is mock_session
+    assert db.auth_time > 0
 
 
 async def test_init_database_non_string_warehouse_raises() -> None:
