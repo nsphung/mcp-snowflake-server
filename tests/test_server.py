@@ -1,22 +1,21 @@
 import importlib.metadata
 import pathlib
 import tomllib
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any, cast
+from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from mcp import types
-from pydantic import AnyUrl
+from mcp import Client, MCPError, types
 
 from mcp_snowflake_server.db_client import SnowflakeDB
 from mcp_snowflake_server.server import (
     Tool,
     _build_exclusion_config,
+    _build_server,
     _dispatch_tool_call,
     _load_exclusion_from_file,
-    _register_handlers,
     _resolve_resource,
     handle_append_insight,
     handle_create_table,
@@ -50,7 +49,8 @@ async def test_handle_tool_errors_passes_through() -> None:
         return [types.TextContent(type="text", text=x)]
 
     result = await ok_func("hello")
-    assert _text(result[0]) == "hello"
+    assert not result.is_error
+    assert _text(result.content[0]) == "hello"
 
 
 async def test_handle_tool_errors_catches_exception() -> None:
@@ -59,9 +59,10 @@ async def test_handle_tool_errors_catches_exception() -> None:
         raise RuntimeError("boom")
 
     result = await bad_func()
-    assert len(result) == 1
-    assert "Error:" in _text(result[0])
-    assert "boom" in _text(result[0])
+    assert result.is_error
+    assert len(result.content) == 1
+    assert "Error:" in _text(result.content[0])
+    assert "boom" in _text(result.content[0])
 
 
 # ── handle_list_databases ─────────────────────────────────────────────────────
@@ -282,12 +283,12 @@ async def test_append_insight_missing_arg_raises() -> None:
 
 async def test_append_insight_updates_resource() -> None:
     db = SnowflakeDB({})
-    mock_server = MagicMock()
-    mock_server.request_context.session.send_resource_updated = AsyncMock()
-    result = await handle_append_insight({"insight": "new finding"}, db, None, None, mock_server)
+    mock_ctx = MagicMock()
+    mock_ctx.session.send_resource_updated = AsyncMock()
+    result = await handle_append_insight({"insight": "new finding"}, db, None, None, mock_ctx)
     assert _text(result[0]) == "Insight added to memo"
     assert "new finding" in db.get_memo()
-    mock_server.request_context.session.send_resource_updated.assert_awaited_once()
+    mock_ctx.session.send_resource_updated.assert_awaited_once_with("memo://insights")
 
 
 # ── handle_write_query ────────────────────────────────────────────────────────
@@ -396,27 +397,27 @@ def test_load_exclusion_missing_pattern_returns_empty(tmp_path: pathlib.Path) ->
 def test_resolve_resource_memo() -> None:
     db = SnowflakeDB({})
     db.add_insight("hello")
-    result = _resolve_resource(AnyUrl("memo://insights"), db, {})
+    result = _resolve_resource("memo://insights", db, {})
     assert "hello" in result
 
 
 def test_resolve_resource_table() -> None:
     db = SnowflakeDB({})
     tables_info: dict[str, object] = {"ORDERS": {"TABLE_NAME": "ORDERS", "COLUMNS": {}}}
-    result = _resolve_resource(AnyUrl("context://table/ORDERS"), db, tables_info)
+    result = _resolve_resource("context://table/ORDERS", db, tables_info)
     assert "ORDERS" in result
 
 
 def test_resolve_resource_unknown_table_raises() -> None:
     db = SnowflakeDB({})
     with pytest.raises(ValueError, match="Unknown table"):
-        _resolve_resource(AnyUrl("context://table/MISSING"), db, {})
+        _resolve_resource("context://table/MISSING", db, {})
 
 
 def test_resolve_resource_unknown_uri_raises() -> None:
     db = SnowflakeDB({})
     with pytest.raises(ValueError, match="Unknown resource"):
-        _resolve_resource(AnyUrl("unknown://foo"), db, {})
+        _resolve_resource("unknown://foo", db, {})
 
 
 # ── prefetch_tables ───────────────────────────────────────────────────────────
@@ -456,7 +457,7 @@ async def test_dispatch_tool_call_excluded_tool() -> None:
         exclusion_config={"databases": [], "schemas": [], "tables": []},
         allow_write=False,
         write_detector=SQLWriteDetector(),
-        server=MagicMock(),
+        ctx=MagicMock(),
         exclude_json_results=False,
     )
     assert "excluded" in _text(result[0])
@@ -474,7 +475,7 @@ async def test_dispatch_tool_call_unknown_tool_raises() -> None:
             exclusion_config={"databases": [], "schemas": [], "tables": []},
             allow_write=False,
             write_detector=SQLWriteDetector(),
-            server=MagicMock(),
+            ctx=MagicMock(),
             exclude_json_results=False,
         )
 
@@ -497,7 +498,7 @@ async def test_dispatch_tool_call_list_path_passes_exclusion() -> None:
         exclusion_config=exclusion,
         allow_write=False,
         write_detector=SQLWriteDetector(),
-        server=MagicMock(),
+        ctx=MagicMock(),
         exclude_json_results=True,
     )
     assert handler.await_count == 1
@@ -505,85 +506,21 @@ async def test_dispatch_tool_call_list_path_passes_exclusion() -> None:
     assert handler.await_args_list[0].kwargs["exclude_json_results"] is True
 
 
-# ── _register_handlers / server.main ─────────────────────────────────────────
+# ── _build_server / server.main ──────────────────────────────────────────────
 
 
 class _FakeServer:
-    def __init__(self, _name: str = "fake") -> None:
-        self.request_context = MagicMock()
-        self.request_context.session.send_resource_updated = AsyncMock()
-        self._list_resources: Callable[..., Awaitable[Any]] | None = None
-        self._read_resource: Callable[..., Awaitable[Any]] | None = None
-        self._list_prompts: Callable[..., Awaitable[Any]] | None = None
-        self._get_prompt: Callable[..., Awaitable[Any]] | None = None
-        self._call_tool: Callable[..., Awaitable[Any]] | None = None
-        self._list_tools: Callable[..., Awaitable[Any]] | None = None
+    def __init__(self, _name: str = "fake", **handlers: object) -> None:
+        self.handlers = handlers
 
-    def list_resources(
-        self,
-    ) -> Callable[[Callable[..., Awaitable[Any]]], Callable[..., Awaitable[Any]]]:
-        def decorator(fn: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
-            self._list_resources = fn
-            return fn
-
-        return decorator
-
-    def read_resource(
-        self,
-    ) -> Callable[[Callable[..., Awaitable[Any]]], Callable[..., Awaitable[Any]]]:
-        def decorator(fn: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
-            self._read_resource = fn
-            return fn
-
-        return decorator
-
-    def list_prompts(
-        self,
-    ) -> Callable[[Callable[..., Awaitable[Any]]], Callable[..., Awaitable[Any]]]:
-        def decorator(fn: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
-            self._list_prompts = fn
-            return fn
-
-        return decorator
-
-    def get_prompt(
-        self,
-    ) -> Callable[[Callable[..., Awaitable[Any]]], Callable[..., Awaitable[Any]]]:
-        def decorator(fn: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
-            self._get_prompt = fn
-            return fn
-
-        return decorator
-
-    def call_tool(
-        self,
-    ) -> Callable[[Callable[..., Awaitable[Any]]], Callable[..., Awaitable[Any]]]:
-        def decorator(fn: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
-            self._call_tool = fn
-            return fn
-
-        return decorator
-
-    def list_tools(
-        self,
-    ) -> Callable[[Callable[..., Awaitable[Any]]], Callable[..., Awaitable[Any]]]:
-        def decorator(fn: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
-            self._list_tools = fn
-            return fn
-
-        return decorator
-
-    def get_capabilities(
-        self, notification_options: object, experimental_capabilities: object
-    ) -> dict[str, bool]:
-        return {"ok": True}
+    def create_initialization_options(self) -> None:
+        return None
 
     async def run(self, read_stream: object, write_stream: object, init_options: object) -> None:
         return None
 
 
-async def test_register_handlers_registers_and_executes_closures() -> None:
-    fake_server = _FakeServer()
+async def test_build_server_handlers_via_in_memory_client() -> None:
     db = SnowflakeDB({})
     detector = SQLWriteDetector()
     handler = AsyncMock(return_value=[types.TextContent(type="text", text="ok")])
@@ -591,12 +528,21 @@ async def test_register_handlers_registers_and_executes_closures() -> None:
         Tool(
             name="read_query",
             description="Run query",
-            input_schema={"type": "object"},
+            input_schema={
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
             handler=handler,
-        )
+        ),
+        Tool(
+            name="append_insight",
+            description="Add insight",
+            input_schema={"type": "object"},
+            handler=handle_append_insight,
+        ),
     ]
-    _register_handlers(
-        cast(Any, fake_server),
+    server = _build_server(
         db,
         {"ORDERS": {"TABLE_NAME": "ORDERS", "COLUMNS": {}}},
         allowed_tools,
@@ -607,39 +553,41 @@ async def test_register_handlers_registers_and_executes_closures() -> None:
         exclude_json_results=False,
     )
 
-    assert fake_server._list_resources is not None
-    assert fake_server._list_prompts is not None
-    assert fake_server._get_prompt is not None
-    assert fake_server._list_tools is not None
-    assert fake_server._call_tool is not None
+    async with Client(server) as client:
+        resources = (await client.list_resources()).resources
+        assert [r.uri for r in resources] == ["memo://insights", "context://table/ORDERS"]
 
-    resources = await cast(
-        Callable[[], Awaitable[list[types.Resource]]], fake_server._list_resources
-    )()
-    assert len(resources) == 2  # noqa: PLR2004
-    assert (
-        await cast(Callable[[], Awaitable[list[types.Prompt]]], fake_server._list_prompts)() == []
-    )
-    with pytest.raises(ValueError, match="Unknown prompt"):
-        await cast(
-            Callable[[str, dict[str, str] | None], Awaitable[types.GetPromptResult]],
-            fake_server._get_prompt,
-        )("missing", None)
-    tools = await cast(Callable[[], Awaitable[list[types.Tool]]], fake_server._list_tools)()
-    assert any(t.name == "read_query" for t in tools)
-    result = await cast(
-        Callable[[str, dict[str, str] | None], Awaitable[list[types.TextContent]]],
-        fake_server._call_tool,
-    )("read_query", {"query": "SELECT 1"})
-    assert result[0].text == "ok"
-    handler.assert_awaited_once_with(
-        {"query": "SELECT 1"}, db, detector, False, fake_server, exclude_json_results=False
-    )
-    error_result = await cast(
-        Callable[[str, dict[str, str] | None], Awaitable[list[types.TextContent]]],
-        fake_server._call_tool,
-    )("missing", {})
-    assert "Error:" in error_result[0].text
+        table = await client.read_resource("context://table/ORDERS")
+        assert "ORDERS" in cast(types.TextResourceContents, table.contents[0]).text
+        with pytest.raises(MCPError, match="Unknown resource"):
+            await client.read_resource("unknown://foo")
+
+        assert (await client.list_prompts()).prompts == []
+        with pytest.raises(MCPError, match="Unknown prompt"):
+            await client.get_prompt("missing")
+
+        tools = (await client.list_tools()).tools
+        assert {t.name for t in tools} == {"read_query", "append_insight"}
+
+        result = await client.call_tool("read_query", {"query": "SELECT 1"})
+        assert not result.is_error
+        assert _text(cast(_Response, result.content[0])) == "ok"
+        args = handler.await_args
+        assert args is not None
+        assert args.args[:4] == ({"query": "SELECT 1"}, db, detector, False)
+
+        insight = await client.call_tool("append_insight", {"insight": "found it"})
+        assert not insight.is_error
+        assert "found it" in db.get_memo()
+
+        error_result = await client.call_tool("missing", {})
+        assert error_result.is_error
+        assert "Unknown tool" in _text(cast(_Response, error_result.content[0]))
+
+        invalid = await client.call_tool("read_query", {"query": 1})
+        assert invalid.is_error
+        assert "Invalid arguments" in _text(cast(_Response, invalid.content[0]))
+        assert handler.await_count == 1
 
 
 async def test_server_main_runs_with_fake_stdio(monkeypatch: pytest.MonkeyPatch) -> None:

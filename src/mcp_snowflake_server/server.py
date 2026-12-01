@@ -6,11 +6,11 @@ from collections.abc import Awaitable, Callable
 from functools import wraps
 from typing import cast
 
+import jsonschema
 import mcp.server.stdio
-from mcp import types
-from mcp.server import NotificationOptions, Server
-from mcp.server.models import InitializationOptions
-from pydantic import AnyUrl, BaseModel
+from mcp import MCPError, types
+from mcp.server import Server, ServerRequestContext
+from pydantic import BaseModel
 
 from .db_client import ConnectionConfig, SnowflakeDB, _validate_identifier
 from .serialization import to_json, to_yaml
@@ -32,16 +32,19 @@ logger = logging.getLogger("mcp_snowflake_server")
 
 def handle_tool_errors[**P](
     func: Callable[P, Awaitable[list[ResponseType]]],
-) -> Callable[P, Awaitable[list[ResponseType]]]:
+) -> Callable[P, Awaitable[types.CallToolResult]]:
     """Decorator to standardize tool error handling"""
 
     @wraps(func)
-    async def wrapper(*args: P.args, **kwargs: P.kwargs) -> list[ResponseType]:
+    async def wrapper(*args: P.args, **kwargs: P.kwargs) -> types.CallToolResult:
         try:
-            return await func(*args, **kwargs)
+            return types.CallToolResult(content=list(await func(*args, **kwargs)))
         except Exception as e:
-            logger.error(f"Error in {func.__name__}: {str(e)}")
-            return [types.TextContent(type="text", text=f"Error: {str(e)}")]
+            logger.exception("Error in %s", func.__name__)
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=f"Error: {str(e)}")],
+                is_error=True,
+            )
 
     return wrapper
 
@@ -92,9 +95,9 @@ async def handle_list_databases(
             types.EmbeddedResource(
                 type="resource",
                 resource=types.TextResourceContents(
-                    uri=AnyUrl(f"data://{data_id}"),
+                    uri=f"data://{data_id}",
                     text=json_output,
-                    mimeType="application/json",
+                    mime_type="application/json",
                 ),
             )
         )
@@ -143,9 +146,9 @@ async def handle_list_schemas(
             types.EmbeddedResource(
                 type="resource",
                 resource=types.TextResourceContents(
-                    uri=AnyUrl(f"data://{data_id}"),
+                    uri=f"data://{data_id}",
                     text=json_output,
-                    mimeType="application/json",
+                    mime_type="application/json",
                 ),
             )
         )
@@ -201,9 +204,9 @@ async def handle_list_tables(
             types.EmbeddedResource(
                 type="resource",
                 resource=types.TextResourceContents(
-                    uri=AnyUrl(f"data://{data_id}"),
+                    uri=f"data://{data_id}",
                     text=json_output,
-                    mimeType="application/json",
+                    mime_type="application/json",
                 ),
             )
         )
@@ -253,9 +256,9 @@ async def handle_describe_table(
             types.EmbeddedResource(
                 type="resource",
                 resource=types.TextResourceContents(
-                    uri=AnyUrl(f"data://{data_id}"),
+                    uri=f"data://{data_id}",
                     text=json_output,
-                    mimeType="application/json",
+                    mime_type="application/json",
                 ),
             )
         )
@@ -290,9 +293,9 @@ async def handle_read_query(
             types.EmbeddedResource(
                 type="resource",
                 resource=types.TextResourceContents(
-                    uri=AnyUrl(f"data://{data_id}"),
+                    uri=f"data://{data_id}",
                     text=json_output,
-                    mimeType="application/json",
+                    mime_type="application/json",
                 ),
             )
         )
@@ -304,14 +307,14 @@ async def handle_append_insight(
     db: SnowflakeDB,
     _: object,
     __: object,
-    server: Server,
+    ctx: ServerRequestContext,
     exclude_json_results: bool = False,
 ) -> list[ResponseType]:
     if not arguments or "insight" not in arguments:
         raise ValueError("Missing insight argument")
 
     db.add_insight(arguments["insight"])
-    await server.request_context.session.send_resource_updated(AnyUrl("memo://insights"))
+    await ctx.session.send_resource_updated("memo://insights")
     return [types.TextContent(type="text", text="Insight added to memo")]
 
 
@@ -434,11 +437,11 @@ def _build_exclusion_config(
     return exclusion_config
 
 
-def _resolve_resource(uri: AnyUrl, db: SnowflakeDB, tables_info: dict[str, object]) -> str:
-    if str(uri) == "memo://insights":
+def _resolve_resource(uri: str, db: SnowflakeDB, tables_info: dict[str, object]) -> str:
+    if uri == "memo://insights":
         return str(db.get_memo())
-    elif str(uri).startswith("context://table"):
-        table_name = str(uri).split("/")[-1]
+    elif uri.startswith("context://table"):
+        table_name = uri.rsplit("/", 1)[-1]
         if table_name in tables_info:
             return str(to_yaml(tables_info[table_name]))
         else:
@@ -457,7 +460,7 @@ async def _dispatch_tool_call(
     exclusion_config: dict[str, list[str]],
     allow_write: bool,
     write_detector: SQLWriteDetector,
-    server: Server,
+    ctx: ServerRequestContext,
     exclude_json_results: bool,
 ) -> list[ResponseType]:
     if name in exclude_tools:
@@ -467,16 +470,22 @@ async def _dispatch_tool_call(
                 text=f"Tool {name} is excluded from this data connection",
             )
         ]
-    handler = next((tool.handler for tool in allowed_tools if tool.name == name), None)
-    if not handler:
+    tool = next((t for t in allowed_tools if t.name == name), None)
+    if not tool:
         raise ValueError(f"Unknown tool: {name}")
+    # mcp v2 low-level Server no longer validates arguments against input_schema
+    try:
+        jsonschema.validate(arguments or {}, tool.input_schema)
+    except jsonschema.ValidationError as e:
+        raise ValueError(f"Invalid arguments: {e.message}") from e
+    handler = tool.handler
     if name in ["list_databases", "list_schemas", "list_tables"]:
         return await handler(
             arguments,
             db,
             write_detector,
             allow_write,
-            server,
+            ctx,
             exclusion_config=exclusion_config,
             exclude_json_results=exclude_json_results,
         )
@@ -485,13 +494,12 @@ async def _dispatch_tool_call(
         db,
         write_detector,
         allow_write,
-        server,
+        ctx,
         exclude_json_results=exclude_json_results,
     )
 
 
-def _register_handlers(
-    server: Server,
+def _build_server(
     db: SnowflakeDB,
     tables_info: dict[str, object],
     allowed_tools: list[Tool],
@@ -501,72 +509,93 @@ def _register_handlers(
     allow_write: bool,
     write_detector: SQLWriteDetector,
     exclude_json_results: bool,
-) -> None:
-    @server.list_resources()
-    async def handle_list_resources() -> list[types.Resource]:
+) -> Server:
+    async def handle_list_resources(
+        ctx: ServerRequestContext, params: types.PaginatedRequestParams | None
+    ) -> types.ListResourcesResult:
         resources = [
             types.Resource(
-                uri=AnyUrl("memo://insights"),
+                uri="memo://insights",
                 name="Data Insights Memo",
                 description="A living document of discovered data insights",
-                mimeType="text/plain",
+                mime_type="text/plain",
             )
         ]
         table_brief_resources = [
             types.Resource(
-                uri=AnyUrl(f"context://table/{table_name}"),
+                uri=f"context://table/{table_name}",
                 name=f"{table_name} table",
                 description=f"Description of the {table_name} table",
-                mimeType="text/plain",
+                mime_type="text/plain",
             )
             for table_name in tables_info.keys()
         ]
         resources += table_brief_resources
-        return resources
+        return types.ListResourcesResult(resources=resources)
 
-    @server.read_resource()
-    async def handle_read_resource(uri: AnyUrl) -> str:
-        return _resolve_resource(uri, db, tables_info)
+    async def handle_read_resource(
+        ctx: ServerRequestContext, params: types.ReadResourceRequestParams
+    ) -> types.ReadResourceResult:
+        try:
+            text = _resolve_resource(params.uri, db, tables_info)
+        except ValueError as e:
+            raise MCPError(code=types.INVALID_PARAMS, message=str(e)) from e
+        return types.ReadResourceResult(
+            contents=[types.TextResourceContents(uri=params.uri, text=text, mime_type="text/plain")]
+        )
 
-    @server.list_prompts()
-    async def handle_list_prompts() -> list[types.Prompt]:
-        return []
+    async def handle_list_prompts(
+        ctx: ServerRequestContext, params: types.PaginatedRequestParams | None
+    ) -> types.ListPromptsResult:
+        return types.ListPromptsResult(prompts=[])
 
-    @server.get_prompt()
     async def handle_get_prompt(
-        name: str, arguments: dict[str, str] | None
+        ctx: ServerRequestContext, params: types.GetPromptRequestParams
     ) -> types.GetPromptResult:
-        raise ValueError(f"Unknown prompt: {name}")
+        raise MCPError(code=types.INVALID_PARAMS, message=f"Unknown prompt: {params.name}")
 
-    @server.call_tool()
     @handle_tool_errors
-    async def handle_call_tool(name: str, arguments: dict[str, str] | None) -> list[ResponseType]:
+    async def handle_call_tool(
+        ctx: ServerRequestContext, params: types.CallToolRequestParams
+    ) -> list[ResponseType]:
         return await _dispatch_tool_call(
-            name,
-            arguments,
+            params.name,
+            params.arguments,
             db,
             allowed_tools,
             exclude_tools,
             exclusion_config=exclusion_config,
             allow_write=allow_write,
             write_detector=write_detector,
-            server=server,
+            ctx=ctx,
             exclude_json_results=exclude_json_results,
         )
 
-    @server.list_tools()
-    async def handle_list_tools() -> list[types.Tool]:
+    async def handle_list_tools(
+        ctx: ServerRequestContext, params: types.PaginatedRequestParams | None
+    ) -> types.ListToolsResult:
         logger.info("Listing tools")
         logger.warning(f"Allowed tools: {allowed_tools}")
         tools = [
             types.Tool(
                 name=tool.name,
                 description=tool.description,
-                inputSchema=tool.input_schema,
+                input_schema=tool.input_schema,
             )
             for tool in allowed_tools
         ]
-        return tools
+        return types.ListToolsResult(tools=tools)
+
+    return Server(
+        "snowflake",
+        version=importlib.metadata.version("mcp-snowflake-server-nsp"),
+        on_list_resources=handle_list_resources,
+        on_read_resource=handle_read_resource,
+        on_list_prompts=handle_list_prompts,
+        on_get_prompt=handle_get_prompt,
+        on_call_tool=handle_call_tool,
+        on_list_tools=handle_list_tools,
+    )
 
 
 # ruff: disable[PLR0917]
@@ -596,7 +625,6 @@ async def main(
     _connection_args: ConnectionConfig = connection_args if connection_args is not None else {}
     db = SnowflakeDB(_connection_args)
     db.start_init_connection()
-    server = Server("snowflake-manager")
     write_detector = SQLWriteDetector()
 
     tables_info = (await prefetch_tables(db, _connection_args)) if prefetch else {}
@@ -725,8 +753,7 @@ async def main(
 
     logger.info("Allowed tools: %s", [tool.name for tool in allowed_tools])
 
-    _register_handlers(
-        server,
+    server = _build_server(
         db,
         tables_info,
         allowed_tools,
@@ -740,18 +767,7 @@ async def main(
     # Start server
     async with mcp.server.stdio.stdio_server() as (read_stream, write_stream):
         logger.info("Server running with stdio transport")
-        await server.run(
-            read_stream,
-            write_stream,
-            InitializationOptions(
-                server_name="snowflake",
-                server_version=importlib.metadata.version("mcp-snowflake-server-nsp"),
-                capabilities=server.get_capabilities(
-                    notification_options=NotificationOptions(),
-                    experimental_capabilities={},
-                ),
-            ),
-        )
+        await server.run(read_stream, write_stream, server.create_initialization_options())
 
 
 # ruff: enable[PLR0917]

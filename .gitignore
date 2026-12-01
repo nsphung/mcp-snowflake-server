@@ -15,4 +15,5 @@ __pycache__/
 .pytest_cache/
 .coverage
 htmlcov/
+diff_with_main.diff
 node_modules/
