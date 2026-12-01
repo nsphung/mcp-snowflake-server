@@ -12,8 +12,8 @@ dependencies = [
   "jsonschema>=4.25.1", # tool input validation; mcp v2 low-level Server dropped it
   "snowflake-connector-python[pandas]==4.8.1",
   "pandas>=2.3.3,<3.0.0", # python_version >= '3.13' / restriction from snowflake-connector-python[pandas]
-  "python-dotenv==1.2.3",
-  "sqlparse==0.6.0",
+  "python-dotenv==1.2.4",
+  "sqlparse==0.6.1",
   "snowflake-snowpark-python==1.50.0",
 ]
 
@@ -64,14 +64,14 @@ constraint-dependencies = [
 [dependency-groups]
 dev = [
   "mypy==2.4.1",
-  "ruff==0.17.5",
+  "ruff==0.17.6",
   "types-pyyaml>=6.0.12.20260408",
   "types-jsonschema",
   "pytest>=8.3",
   "pytest-asyncio>=0.26",
   "pytest-cov>=6.0",
   "snowflake-snowpark-python[localtest]==1.50.0",
-  "prek==0.5.11",
+  "prek==0.5.12",
 ]
 
 [project.scripts]
