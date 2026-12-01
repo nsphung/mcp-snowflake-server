@@ -513,8 +513,8 @@ class _FakeServer:
     def __init__(self, _name: str = "fake", **handlers: object) -> None:
         self.handlers = handlers
 
-    def get_capabilities(self, notification_options: object) -> dict[str, bool]:
-        return {"ok": True}
+    def create_initialization_options(self) -> None:
+        return None
 
     async def run(self, read_stream: object, write_stream: object, init_options: object) -> None:
         return None
@@ -528,7 +528,11 @@ async def test_build_server_handlers_via_in_memory_client() -> None:
         Tool(
             name="read_query",
             description="Run query",
-            input_schema={"type": "object"},
+            input_schema={
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
             handler=handler,
         ),
         Tool(
@@ -579,6 +583,11 @@ async def test_build_server_handlers_via_in_memory_client() -> None:
         error_result = await client.call_tool("missing", {})
         assert error_result.is_error
         assert "Unknown tool" in _text(cast(_Response, error_result.content[0]))
+
+        invalid = await client.call_tool("read_query", {"query": 1})
+        assert invalid.is_error
+        assert "Invalid arguments" in _text(cast(_Response, invalid.content[0]))
+        assert handler.await_count == 1
 
 
 async def test_server_main_runs_with_fake_stdio(monkeypatch: pytest.MonkeyPatch) -> None:

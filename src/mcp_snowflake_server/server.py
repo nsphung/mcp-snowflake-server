@@ -6,9 +6,10 @@ from collections.abc import Awaitable, Callable
 from functools import wraps
 from typing import cast
 
+import jsonschema
 import mcp.server.stdio
 from mcp import MCPError, types
-from mcp.server import InitializationOptions, NotificationOptions, Server, ServerRequestContext
+from mcp.server import Server, ServerRequestContext
 from pydantic import BaseModel
 
 from .db_client import ConnectionConfig, SnowflakeDB, _validate_identifier
@@ -39,7 +40,7 @@ def handle_tool_errors[**P](
         try:
             return types.CallToolResult(content=list(await func(*args, **kwargs)))
         except Exception as e:
-            logger.error(f"Error in {func.__name__}: {str(e)}")
+            logger.exception("Error in %s", func.__name__)
             return types.CallToolResult(
                 content=[types.TextContent(type="text", text=f"Error: {str(e)}")],
                 is_error=True,
@@ -469,9 +470,15 @@ async def _dispatch_tool_call(
                 text=f"Tool {name} is excluded from this data connection",
             )
         ]
-    handler = next((tool.handler for tool in allowed_tools if tool.name == name), None)
-    if not handler:
+    tool = next((t for t in allowed_tools if t.name == name), None)
+    if not tool:
         raise ValueError(f"Unknown tool: {name}")
+    # mcp v2 low-level Server no longer validates arguments against input_schema
+    try:
+        jsonschema.validate(arguments or {}, tool.input_schema)
+    except jsonschema.ValidationError as e:
+        raise ValueError(f"Invalid arguments: {e.message}") from e
+    handler = tool.handler
     if name in ["list_databases", "list_schemas", "list_tables"]:
         return await handler(
             arguments,
@@ -580,7 +587,8 @@ def _build_server(
         return types.ListToolsResult(tools=tools)
 
     return Server(
-        "snowflake-manager",
+        "snowflake",
+        version=importlib.metadata.version("mcp-snowflake-server-nsp"),
         on_list_resources=handle_list_resources,
         on_read_resource=handle_read_resource,
         on_list_prompts=handle_list_prompts,
@@ -759,15 +767,7 @@ async def main(
     # Start server
     async with mcp.server.stdio.stdio_server() as (read_stream, write_stream):
         logger.info("Server running with stdio transport")
-        await server.run(
-            read_stream,
-            write_stream,
-            InitializationOptions(
-                server_name="snowflake",
-                server_version=importlib.metadata.version("mcp-snowflake-server-nsp"),
-                capabilities=server.get_capabilities(notification_options=NotificationOptions()),
-            ),
-        )
+        await server.run(read_stream, write_stream, server.create_initialization_options())
 
 
 # ruff: enable[PLR0917]
