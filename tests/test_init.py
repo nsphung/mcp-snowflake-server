@@ -108,6 +108,38 @@ def test_main_requires_both_toml_args(monkeypatch: pytest.MonkeyPatch) -> None:
         main()
 
 
+@pytest.mark.parametrize(
+    "content,error_type,error_message",
+    [
+        (None, FileNotFoundError, "TOML file not found"),
+        ('[prod]\naccount = "prod"\n', KeyError, "Connection 'dev' not found"),
+        ("not valid [ toml", ValueError, "Invalid TOML file"),
+    ],
+)
+def test_main_wraps_toml_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+    content: str | None,
+    error_type: type[Exception],
+    error_message: str,
+) -> None:
+    toml_file = tmp_path / "connections.toml"
+    if content is not None:
+        write_toml(toml_file, content)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["prog", "--connections-file", str(toml_file), "--connection-name", "dev"],
+    )
+
+    with pytest.raises(ValueError, match="Failed to load TOML configuration") as exc_info:
+        main()
+
+    assert error_message in str(exc_info.value)
+    assert isinstance(exc_info.value.__context__, error_type)
+    assert error_message in str(exc_info.value.__context__)
+
+
 def test_main_asserts_missing_database(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "mcp_snowflake_server.os.getenv",

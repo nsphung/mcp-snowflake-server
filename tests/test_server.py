@@ -7,6 +7,7 @@ from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import sqlparse
 from mcp import Client, MCPError, types
 
 from mcp_snowflake_server.db_client import SnowflakeDB
@@ -259,6 +260,21 @@ async def test_read_query_blocks_grant() -> None:
     db.execute_query.assert_not_called()
 
 
+async def test_read_query_blocks_select_with_writable_cte() -> None:
+    db = MagicMock(spec=SnowflakeDB)
+    db.execute_query = AsyncMock()
+    detector = SQLWriteDetector()
+    query = "WITH changed AS (DELETE FROM t RETURNING *) SELECT * FROM changed"
+
+    assert sqlparse.parse(query)[0].get_type() == "SELECT"
+    analysis = detector.analyze_query(query)
+    assert analysis["has_cte_write"] is True
+    assert "DELETE" in analysis["write_operations"]
+    with pytest.raises(ValueError, match="single SELECT"):
+        await handle_read_query({"query": query}, db, detector)
+    db.execute_query.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "query",
     [
@@ -370,6 +386,15 @@ async def test_create_table_wrong_statement_raises() -> None:
     db = MagicMock(spec=SnowflakeDB)
     with pytest.raises(ValueError, match="Only CREATE TABLE"):
         await handle_create_table({"query": "DROP TABLE t"}, db, None, True, None)
+
+
+@pytest.mark.parametrize("arguments", [None, {}, {"other": "CREATE TABLE t (id INT)"}])
+async def test_create_table_missing_query_raises(arguments: dict[str, str] | None) -> None:
+    db = MagicMock(spec=SnowflakeDB)
+    db.execute_query = AsyncMock()
+    with pytest.raises(ValueError, match="Missing query argument"):
+        await handle_create_table(arguments, db, None, True, None)
+    db.execute_query.assert_not_called()
 
 
 async def test_create_table_executes(fake_db: SnowflakeDB, patched_sql: dict) -> None:
@@ -654,6 +679,128 @@ async def test_server_main_runs_with_fake_stdio(monkeypatch: pytest.MonkeyPatch)
         exclude_patterns={"tables": ["tmp"]},
         exclude_json_results=True,
     )
+
+
+@pytest.mark.parametrize(
+    ("allow_write", "excluded", "expected_tools"),
+    [
+        (
+            True,
+            [],
+            {
+                "list_databases",
+                "list_schemas",
+                "list_tables",
+                "describe_table",
+                "read_query",
+                "append_insight",
+                "write_query",
+                "create_table",
+            },
+        ),
+        (
+            True,
+            ["write_query", "read_query"],
+            {
+                "list_databases",
+                "list_schemas",
+                "list_tables",
+                "describe_table",
+                "append_insight",
+                "create_table",
+            },
+        ),
+        (
+            True,
+            ["create_table"],
+            {
+                "list_databases",
+                "list_schemas",
+                "list_tables",
+                "describe_table",
+                "read_query",
+                "append_insight",
+                "write_query",
+            },
+        ),
+        (
+            False,
+            [],
+            {
+                "list_databases",
+                "list_schemas",
+                "list_tables",
+                "describe_table",
+                "read_query",
+                "append_insight",
+            },
+        ),
+    ],
+)
+async def test_server_main_tool_registration_and_exclusions(
+    monkeypatch: pytest.MonkeyPatch,
+    allow_write: bool,
+    excluded: list[str],
+    expected_tools: set[str],
+) -> None:
+    db = MagicMock(spec=SnowflakeDB)
+    db.execute_query = AsyncMock(return_value=([{"N": 1}], "data-id"))
+    server_factory = MagicMock(side_effect=_FakeServer)
+
+    @asynccontextmanager
+    async def _fake_stdio_server() -> AsyncIterator[tuple[str, str]]:
+        yield ("read", "write")
+
+    monkeypatch.setattr("mcp_snowflake_server.server.SnowflakeDB", lambda _: db)
+    monkeypatch.setattr("mcp_snowflake_server.server.Server", server_factory)
+    monkeypatch.setattr(
+        "mcp_snowflake_server.server.mcp.server.stdio.stdio_server", _fake_stdio_server
+    )
+    monkeypatch.setattr("mcp_snowflake_server.server.importlib.metadata.version", lambda _: "0.0.0")
+
+    await server_main(allow_write=allow_write, exclude_tools=excluded)
+
+    db.start_init_connection.assert_called_once()
+    assert server_factory.call_args is not None
+    handlers = server_factory.call_args.kwargs
+    list_tools = handlers["on_list_tools"]
+    call_tool = handlers["on_call_tool"]
+    tools = await list_tools(MagicMock(), None)
+    assert {tool.name for tool in tools.tools} == expected_tools
+
+    for name in excluded:
+        result = await call_tool(
+            MagicMock(), types.CallToolRequestParams(name=name, arguments={"query": "SELECT 1"})
+        )
+        assert not result.is_error
+        assert _text(cast(_Response, result.content[0])) == (
+            f"Tool {name} is excluded from this data connection"
+        )
+    db.execute_query.assert_not_called()
+
+    for name, query in (
+        ("write_query", "INSERT INTO t VALUES (1)"),
+        ("create_table", "CREATE TABLE t (id INT)"),
+    ):
+        if name in excluded:
+            continue
+        db.execute_query.reset_mock()
+        result = await call_tool(
+            MagicMock(), types.CallToolRequestParams(name=name, arguments={"query": query})
+        )
+        if name in expected_tools:
+            assert not result.is_error
+            if name == "create_table":
+                assert "Table created successfully. data_id = data-id" == _text(
+                    cast(_Response, result.content[0])
+                )
+            else:
+                assert "'N': 1" in _text(cast(_Response, result.content[0]))
+            db.execute_query.assert_awaited_once_with(query)
+        else:
+            assert result.is_error
+            assert f"Unknown tool: {name}" in _text(cast(_Response, result.content[0]))
+            db.execute_query.assert_not_called()
 
 
 # ── package metadata lookup ────────────────────────────────────────────────────

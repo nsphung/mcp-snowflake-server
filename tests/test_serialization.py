@@ -1,10 +1,11 @@
 import json
 import math
-from datetime import date, time
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 
 import pandas as pd
 import pytest
+import yaml
 
 from mcp_snowflake_server.serialization import (
     _serialize_value,
@@ -61,6 +62,36 @@ def test_to_yaml_returns_str() -> None:
     result = to_yaml({"key": "value"})
     assert isinstance(result, str)
     assert len(result) > 0
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        (date(2024, 2, 29), "2024-02-29"),
+        (pd.Timestamp("2024-03-15 10:11:12"), "2024-03-15T10:11:12"),
+        (
+            pd.Timestamp("2024-03-15T10:11:12.123456789+05:30"),
+            "2024-03-15T10:11:12.123456789+05:30",
+        ),
+    ],
+)
+def test_to_yaml_date_and_pandas_timestamp_are_strings(value: object, expected: str) -> None:
+    parsed = yaml.safe_load(to_yaml({"value": value}))
+    assert type(parsed["value"]) is str
+    assert parsed["value"] == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        datetime(2024, 3, 15, 10, 11, 12, 123456),
+        datetime(2024, 3, 15, 10, 11, 12, tzinfo=timezone(timedelta(hours=5, minutes=30))),
+    ],
+)
+def test_to_yaml_datetime_roundtrip(value: datetime) -> None:
+    parsed = yaml.safe_load(to_yaml({"value": value}))
+    assert type(parsed["value"]) is datetime
+    assert parsed["value"] == value
 
 
 def test_to_yaml_nat_is_null() -> None:
