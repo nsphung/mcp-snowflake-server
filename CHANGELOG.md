@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.14.7](https://github.com/nsphung/mcp-snowflake-server/compare/v0.14.6...v0.14.7) (2026-12-01)
+
+
+### 🐛 Bug Fixes
+
+* block DCL and USE statements in read_query (GHSA-vr4q-qmpf-6m9g) ([2405446](https://github.com/nsphung/mcp-snowflake-server/commit/240544631d6e2df7feb03ed2596a0078dc9a58fd))
+
+
+### 🧹 Miscellaneous
+
+* **deps-dev:** bump types-pyyaml from 6.0.12.20260815 to 6.0.12.20261122 ([#166](https://github.com/nsphung/mcp-snowflake-server/issues/166)) ([827dd99](https://github.com/nsphung/mcp-snowflake-server/commit/827dd99358b162f309827172b29e3b461e1952bd))
+* **deps:** bump jsonschema from 4.25.1 to 4.26.0 in the minor-updates group across 1 directory ([#165](https://github.com/nsphung/mcp-snowflake-server/issues/165)) ([af04f71](https://github.com/nsphung/mcp-snowflake-server/commit/af04f71a794cdd131532277c43ac97b053aa7dfe))
+* **deps:** bump the patch-updates group across 1 directory with 4 updates ([#164](https://github.com/nsphung/mcp-snowflake-server/issues/164)) ([eb4f59f](https://github.com/nsphung/mcp-snowflake-server/commit/eb4f59f10ca9220d2b956081381db0bc82238d9e))
+
 ## [0.14.6](https://github.com/nsphung/mcp-snowflake-server/compare/v0.14.5...v0.14.6) (2026-12-01)
 
 
