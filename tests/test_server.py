@@ -36,6 +36,19 @@ from mcp_snowflake_server.write_detector import SQLWriteDetector
 type _Response = types.TextContent | types.ImageContent | types.EmbeddedResource
 
 
+_FILE_TRANSFER_QUERIES = [
+    "COPY INTO t FROM @mystage",
+    "COPY INTO @mystage/out FROM (SELECT 1)",
+    "COPY INTO 's3://example-bucket/out/' FROM (SELECT 1)",
+    "COPY FILES INTO @target FROM @source",
+    "PUT file:///tmp/input.csv @mystage",
+    "GET @mystage file:///tmp/output/",
+    "REMOVE @mystage",
+    "RM @mystage/file",
+    "UNLOAD example",
+]
+
+
 def _text(content: _Response) -> str:
     assert isinstance(content, types.TextContent)
     return str(content.text)
@@ -282,6 +295,8 @@ async def test_read_query_blocks_select_with_writable_cte() -> None:
         "REMOVE @mystage",
         "SELECT SYSTEM$CANCEL_QUERY('query-id')",
         "SELECT unknown_udf(1)",
+        "SELECT db.public.lateral(1)",
+        "WITH x(n) AS (SELECT db.public.lateral(1)) SELECT * FROM x",
         "SELECT 1; USE ROLE ACCOUNTADMIN",
     ],
 )
@@ -291,6 +306,64 @@ async def test_read_query_rejects_unsupported_sql_without_execution(query: str) 
     with pytest.raises(ValueError, match="single SELECT"):
         await handle_read_query({"query": query}, db, SQLWriteDetector())
     db.execute_query.assert_not_called()
+
+
+@pytest.mark.parametrize("query", _FILE_TRANSFER_QUERIES)
+@pytest.mark.parametrize("form", ["plain", "comments", "multiple"])
+async def test_read_query_blocks_file_transfers(query: str, form: str) -> None:
+    if form == "comments":
+        query = f"/* transfer */ {query.lower()}; -- trailing comment"
+    elif form == "multiple":
+        query = f"SELECT 1; {query};"
+    db = MagicMock(spec=SnowflakeDB)
+    db.execute_query = AsyncMock()
+    with pytest.raises(ValueError, match="single SELECT"):
+        await handle_read_query({"query": query}, db, SQLWriteDetector())
+    db.execute_query.assert_not_called()
+
+
+@pytest.mark.parametrize("query", ["SELECT GET(v, 'key') FROM t", "SELECT (GET(v, 'key')) FROM t"])
+async def test_read_query_forwards_get_function_unchanged(query: str) -> None:
+    db = MagicMock(spec=SnowflakeDB)
+    db.execute_query = AsyncMock(return_value=([{"RESULT": 1}], "data-id"))
+    await handle_read_query({"query": query}, db, SQLWriteDetector())
+    db.execute_query.assert_awaited_once_with(query)
+
+
+async def test_read_query_forwards_cte_column_list_unchanged() -> None:
+    db = MagicMock(spec=SnowflakeDB)
+    db.execute_query = AsyncMock(return_value=([{"RESULT": 1}], "data-id"))
+    query = "WITH x(n) AS (SELECT 1) SELECT * FROM x"
+    await handle_read_query({"query": query}, db, SQLWriteDetector())
+    db.execute_query.assert_awaited_once_with(query)
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT TYPEOF(BB_ID) AS bb_id_type, ARRAY_SIZE(BB_ID) AS bb_id_count "
+        "FROM MY_DB.MY_SCH.MY_TABLE "
+        "WHERE BB_ID IS NOT NULL LIMIT 5",
+        "SELECT v, TYPEOF(v) AS json_type, OBJECT_KEYS(v) AS top_level_keys "
+        "FROM db.schema.t WHERE v IS NOT NULL LIMIT 5",
+    ],
+)
+async def test_read_query_forwards_expanded_reads_unchanged(query: str) -> None:
+    db = MagicMock(spec=SnowflakeDB)
+    db.execute_query = AsyncMock(return_value=([{"RESULT": 1}], "data-id"))
+    await handle_read_query({"query": query}, db, SQLWriteDetector())
+    db.execute_query.assert_awaited_once_with(query)
+
+
+async def test_read_query_forwards_session_context_unchanged() -> None:
+    db = MagicMock(spec=SnowflakeDB)
+    db.execute_query = AsyncMock(return_value=([{"RESULT": 1}], "data-id"))
+    query = (
+        "SELECT CURRENT_USER(), CURRENT_ROLE(), CURRENT_WAREHOUSE(), "
+        "CURRENT_DATABASE(), CURRENT_SCHEMA()"
+    )
+    await handle_read_query({"query": query}, db, SQLWriteDetector())
+    db.execute_query.assert_awaited_once_with(query)
 
 
 async def test_read_query_forwards_json_path_unchanged() -> None:
@@ -777,6 +850,16 @@ async def test_server_main_tool_registration_and_exclusions(
             f"Tool {name} is excluded from this data connection"
         )
     db.execute_query.assert_not_called()
+
+    if not allow_write:
+        for query in _FILE_TRANSFER_QUERIES:
+            result = await call_tool(
+                MagicMock(),
+                types.CallToolRequestParams(name="read_query", arguments={"query": query}),
+            )
+            assert result.is_error
+            assert "single SELECT" in _text(cast(_Response, result.content[0]))
+            db.execute_query.assert_not_called()
 
     for name, query in (
         ("write_query", "INSERT INTO t VALUES (1)"),

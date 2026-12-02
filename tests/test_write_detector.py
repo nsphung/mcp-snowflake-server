@@ -16,6 +16,73 @@ def test_select_not_write(detector: SQLWriteDetector) -> None:
     assert result["has_cte_write"] is False
 
 
+@pytest.mark.parametrize(
+    ("query", "operation"),
+    [
+        ("COPY INTO t FROM @stage", "COPY"),
+        ("COPY INTO @stage/out FROM (SELECT 1)", "COPY"),
+        ("COPY INTO 's3://example-bucket/out/' FROM (SELECT 1)", "COPY"),
+        ("COPY FILES INTO @target FROM @source", "COPY"),
+        ("PUT file:///tmp/input.csv @stage", "PUT"),
+        ("GET @stage file:///tmp/output/", "GET"),
+        ("REMOVE @stage/file", "REMOVE"),
+        ("RM @stage/file", "RM"),
+        # Defensive dialect coverage; Snowflake unloads through COPY INTO.
+        ("UNLOAD example", "UNLOAD"),
+    ],
+)
+@pytest.mark.parametrize("form", ["plain", "lowercase", "comments", "multiple", "cte"])
+def test_file_transfer_commands_detected(
+    detector: SQLWriteDetector, query: str, operation: str, form: str
+) -> None:
+    if form == "lowercase":
+        query = query.lower()
+    elif form == "comments":
+        query = "-- transfer\n/* leading comment */ " + query.replace(" ", " /* gap */ ") + ";"
+    elif form == "multiple":
+        query = f"SELECT 1; {query};"
+    elif form == "cte":
+        # Parser regression only: transfer commands are not valid Snowflake CTE bodies.
+        query = f"WITH changed AS ({query}) SELECT * FROM changed"
+
+    result = detector.analyze_query(query)
+    assert result["contains_write"] is True
+    assert result["write_operations"] == (
+        {operation, "CTE_WRITE"} if form == "cte" else {operation}
+    )
+    assert result["has_cte_write"] is (form == "cte")
+    assert detector.is_allowed_read_query(query) is False
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT GET(v, 'key') FROM t",
+        "SELECT (GET(v, 'key')) FROM t",
+        "SELECT (GET (v, 'key')) FROM t",
+        "SELECT COALESCE(GET(v, 'key'), GET_PATH(v, 'key')) FROM t",
+        "SELECT 'COPY PUT GET REMOVE RM UNLOAD' AS value",
+        "SELECT $$COPY INTO @stage FROM t; REMOVE @stage$$ AS value",
+        'SELECT "COPY", "PUT", "GET", "REMOVE", "RM", "UNLOAD" FROM t',
+        "SELECT t.put, t.remove, t.unload, v:remove, remove_flag FROM t",
+        "SELECT (put), (remove), (unload) FROM t",
+        "SELECT 1 AS put, 2 AS remove, 3 AS unload",
+        "WITH put AS (SELECT 1 AS n), remove AS (SELECT n FROM put) SELECT * FROM remove",
+        "WITH x AS (SELECT GET(v, 'key') FROM t) SELECT * FROM x",
+        "SELECT 1 /* COPY PUT GET REMOVE RM UNLOAD */; -- REMOVE @stage",
+    ],
+)
+def test_file_transfer_words_in_reads_are_not_commands(
+    detector: SQLWriteDetector, query: str
+) -> None:
+    assert detector.analyze_query(query) == {
+        "contains_write": False,
+        "write_operations": set(),
+        "has_cte_write": False,
+    }
+    assert detector.is_allowed_read_query(query) is True
+
+
 def test_execute_immediate_write(detector: SQLWriteDetector) -> None:
     result = detector.analyze_query('EXECUTE IMMEDIATE "DROP TABLE my_important_table";')
     assert result["contains_write"] is True
@@ -186,6 +253,46 @@ def test_read_only_cte_does_not_match_write_substrings(
 @pytest.mark.parametrize(
     "query",
     [
+        "WITH x(n) AS (SELECT 1) SELECT * FROM x",
+        'WITH "x"("n", "other") AS (SELECT 1, 2) SELECT * FROM "x"',
+        "WITH first AS (SELECT 1), second(n) AS (SELECT 2) SELECT * FROM second",
+        "WITH x(n) AS (SELECT 1), y(m) AS (SELECT n FROM x) SELECT * FROM y",
+        "WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM x WHERE n < 3) "
+        "SELECT * FROM x",
+        "SELECT * FROM (WITH x(n) AS (SELECT 1) SELECT * FROM x)",
+        "WITH x(n) AS (WITH y(m) AS (SELECT 1) SELECT m FROM y) SELECT * FROM x",
+        "WITH x /* name */ (n /* column */) AS (SELECT 1) SELECT * FROM x",
+        "WITH x(replace) AS (SELECT 1) SELECT * FROM x",
+    ],
+)
+def test_read_policy_accepts_cte_column_lists(detector: SQLWriteDetector, query: str) -> None:
+    assert detector.is_allowed_read_query(query) is True
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT db.public.lateral(1)",
+        "SELECT db.public.over(1)",
+        "SELECT db.public.select(1)",
+        "WITH x(n) AS (SELECT db.public.lateral(1)) SELECT * FROM x",
+        "WITH x(n) AS (SELECT unknown_udf(1)) SELECT * FROM x",
+        "WITH x(n) AS (SELECT my_sequence.NEXTVAL) SELECT * FROM x",
+        "WITH x(n) AS (SELECT 1) SELECT x(n) FROM x",
+        "WITH x(n) AS (DELETE FROM t RETURNING *) SELECT * FROM x",
+        "WITH db.public.x(n) AS (SELECT 1) SELECT * FROM x",
+        "WITH COUNT(1) AS (SELECT 1) SELECT 1",
+        "WITH x(unknown_udf(1)) AS (SELECT 1) SELECT * FROM x",
+        "WITH x(n + 1) AS (SELECT 1) SELECT * FROM x",
+    ],
+)
+def test_read_policy_ctes_do_not_bypass_call_checks(detector: SQLWriteDetector, query: str) -> None:
+    assert detector.is_allowed_read_query(query) is False
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
         "SELECT v:use, v:grant, v:revoke FROM t",
         "SELECT 1 AS use",
         "WITH x AS (SELECT v:use FROM t) SELECT * FROM x",
@@ -201,6 +308,93 @@ def test_read_only_cte_does_not_match_write_substrings(
 )
 def test_read_policy_accepts_supported_reads(detector: SQLWriteDetector, query: str) -> None:
     assert detector.analyze_query(query)["contains_write"] is False
+    assert detector.is_allowed_read_query(query) is True
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT CURRENT_USER(), CURRENT_ROLE(), CURRENT_WAREHOUSE(), "
+        "CURRENT_DATABASE(), CURRENT_SCHEMA()",
+        "SELECT current_warehouse()",
+        "SELECT CURRENT_WAREHOUSE /* session context */ () AS warehouse;",
+    ],
+)
+def test_read_policy_accepts_current_warehouse(detector: SQLWriteDetector, query: str) -> None:
+    assert detector.analyze_query(query)["contains_write"] is False
+    assert detector.is_allowed_read_query(query) is True
+
+
+@pytest.mark.parametrize(
+    ("function", "arguments"),
+    [
+        (name, "PARSE_JSON('[1,2]')")
+        for name in (
+            "TYPEOF",
+            "IS_ARRAY",
+            "IS_BINARY",
+            "IS_BOOLEAN",
+            "IS_CHAR",
+            "IS_VARCHAR",
+            "IS_DATE",
+            "IS_DATE_VALUE",
+            "IS_DECIMAL",
+            "IS_DOUBLE",
+            "IS_REAL",
+            "IS_INTEGER",
+            "IS_NULL_VALUE",
+            "IS_OBJECT",
+            "IS_TIME",
+            "IS_TIMESTAMP_LTZ",
+            "IS_TIMESTAMP_NTZ",
+            "IS_TIMESTAMP_TZ",
+            "AS_ARRAY",
+            "AS_OBJECT",
+            "TO_JSON",
+            "ARRAY_DISTINCT",
+            "ARRAY_SORT",
+        )
+    ]
+    + [
+        ("OBJECT_KEYS", "PARSE_JSON('{\"a\":1}')"),
+        ("GET_IGNORE_CASE", "PARSE_JSON('{\"a\":1}'), 'A'"),
+        ("CHECK_JSON", "'{\"a\":1}'"),
+        ("JSON_EXTRACT_PATH_TEXT", "'{\"a\":1}', 'a'"),
+        ("ARRAY_CONTAINS", "1::VARIANT, ARRAY_CONSTRUCT(1, 2)"),
+        ("ARRAY_POSITION", "1::VARIANT, ARRAY_CONSTRUCT(1, 2)"),
+        ("ARRAY_SLICE", "ARRAY_CONSTRUCT(1, 2), 0, 1"),
+        ("ARRAY_TO_STRING", "ARRAY_CONSTRUCT(1, 2), ','"),
+        ("ARRAY_CONSTRUCT_COMPACT", "1, NULL"),
+        ("OBJECT_CONSTRUCT_KEEP_NULL", "'a', NULL"),
+        ("SQRT", "4"),
+        ("REGEXP_SUBSTR", "'abc', 'a'"),
+        ("DATE_PART", "'year', CURRENT_DATE()"),
+        ("LAST_DAY", "CURRENT_DATE()"),
+        ("VARIANCE", "1"),
+    ],
+)
+@pytest.mark.parametrize("lowercase", [False, True])
+def test_read_policy_accepts_reviewed_functions(
+    detector: SQLWriteDetector, function: str, arguments: str, lowercase: bool
+) -> None:
+    name = function.lower() if lowercase else function
+    assert detector.is_allowed_read_query(f"SELECT {name}({arguments})") is True
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT TYPEOF(BB_ID) AS bb_id_type, ARRAY_SIZE(BB_ID) AS bb_id_count "
+        "FROM MY_DB.MY_SCH.MY_TABLE "
+        "WHERE BB_ID IS NOT NULL LIMIT 5",
+        "SELECT v, TYPEOF(v) AS json_type, OBJECT_KEYS(v) AS top_level_keys "
+        "FROM db.schema.t WHERE v IS NOT NULL LIMIT 5",
+        "WITH x AS (SELECT PARSE_JSON('[1,2]') AS v) "
+        "SELECT TYPEOF /* type */ (v), ARRAY_SIZE(AS_ARRAY(v)) FROM x",
+        "SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY value) FROM t",
+    ],
+)
+def test_read_policy_accepts_expanded_read_queries(detector: SQLWriteDetector, query: str) -> None:
     assert detector.is_allowed_read_query(query) is True
 
 
@@ -224,6 +418,14 @@ def test_read_policy_accepts_supported_reads(detector: SQLWriteDetector, query: 
         "SELECT \"SYSTEM$CANCEL_QUERY\"('query-id')",
         "SELECT unknown_udf(1)",
         "SELECT db.schema.count(1)",
+        "SELECT db.schema.typeof(1)",
+        'SELECT "TYPEOF"(1)',
+        "SELECT TYPEOF(unknown_udf(1))",
+        "SELECT TYPEOF(SYSTEM$CANCEL_QUERY('query-id'))",
+        "SELECT TYPEOF(my_sequence.NEXTVAL)",
+        "SELECT TYPEOF(1); DELETE FROM t",
+        "SELECT GROUP(1)",
+        "SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY unknown_udf(1)) FROM t",
         "SELECT IDENTIFIER($name)()",
         "SELECT my_sequence.NEXTVAL",
         'SELECT my_sequence."NEXTVAL"',
