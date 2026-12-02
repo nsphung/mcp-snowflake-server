@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.14.8](https://github.com/nsphung/mcp-snowflake-server/compare/v0.14.7...v0.14.8) (2026-12-02)
+
+
+### 🐛 Bug Fixes
+
+* harden SQL read-query validation (GHSA-5366-x7vr-p2cw) ([b3358fb](https://github.com/nsphung/mcp-snowflake-server/commit/b3358fb1b835bf4f32b4470925e2fcdde6422b94))
+
+
+### ✅ Tests
+
+* Add more test coverage ([#168](https://github.com/nsphung/mcp-snowflake-server/issues/168)) ([17f0529](https://github.com/nsphung/mcp-snowflake-server/commit/17f052946271fdf4b50d2c5412f8a14d5d7deea0))
+
 ## [0.14.7](https://github.com/nsphung/mcp-snowflake-server/compare/v0.14.6...v0.14.7) (2026-12-01)
 
 
