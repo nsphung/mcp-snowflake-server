@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.15.0](https://github.com/nsphung/mcp-snowflake-server/compare/v0.14.8...v0.15.0) (2026-12-03)
+
+
+### ✨ Features
+
+* add max-rows and max-result-bytes options for query limits ([#174](https://github.com/nsphung/mcp-snowflake-server/issues/174)) ([44cec1a](https://github.com/nsphung/mcp-snowflake-server/commit/44cec1a038930871211cd201ed697764f36edee0))
+
+
+### 🧹 Miscellaneous
+
+* **deps:** bump astral-sh/setup-uv from 10.3.3 to 10.4.0 ([#171](https://github.com/nsphung/mcp-snowflake-server/issues/171)) ([ff220e2](https://github.com/nsphung/mcp-snowflake-server/commit/ff220e2631721a6e989676e73cdeb156bcc4fb0f))
+* **deps:** bump docker/github-builder/.github/workflows/build.yml from 1.19.0 to 1.20.0 ([#170](https://github.com/nsphung/mcp-snowflake-server/issues/170)) ([c9bbf35](https://github.com/nsphung/mcp-snowflake-server/commit/c9bbf35c0487b347858d55ae195b30ab72865804))
+* **deps:** bump the actions-patch group across 1 directory with 2 updates ([#176](https://github.com/nsphung/mcp-snowflake-server/issues/176)) ([d4d5032](https://github.com/nsphung/mcp-snowflake-server/commit/d4d5032e22230d8cfadd33e87e86bbf5da4bebb7))
+
+
+### ⚙️ CI/CD & Ops
+
+* group GitHub Actions dependabot updates and add cooldown ([#175](https://github.com/nsphung/mcp-snowflake-server/issues/175)) ([ababacd](https://github.com/nsphung/mcp-snowflake-server/commit/ababacd3e12d6cfda51783ce68c3874bf72297f3))
+
 ## [0.14.8](https://github.com/nsphung/mcp-snowflake-server/compare/v0.14.7...v0.14.8) (2026-12-02)
 
 
