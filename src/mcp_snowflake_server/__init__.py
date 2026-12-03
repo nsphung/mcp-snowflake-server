@@ -10,6 +10,7 @@ import dotenv
 import snowflake.connector
 
 from . import server, write_detector
+from .server import DEFAULT_MAX_RESULT_BYTES
 
 
 logger = logging.getLogger("mcp_snowflake_server")
@@ -45,6 +46,13 @@ def load_connection_from_toml(toml_file: str, connection_name: str) -> dict[str,
         raise KeyError(f"Connection '{connection_name}' not found in TOML file")
 
     return cast(dict[str, Any], connection_config)
+
+
+def _non_negative_int(value: str) -> int:
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError(f"must be >= 0, got {number}")
+    return number
 
 
 def parse_args() -> tuple[dict[str, Any], dict[str, Any]]:
@@ -86,6 +94,23 @@ def parse_args() -> tuple[dict[str, Any], dict[str, Any]]:
         dest="exclude_json_results",
         default=False,
         help="Exclude JSON output from results",
+    )
+    parser.add_argument(
+        "--max-rows",
+        type=_non_negative_int,
+        dest="max_rows",
+        default=0,
+        help="Truncate data tool results after N rows (0 = unlimited, default)",
+    )
+    parser.add_argument(
+        "--max-result-bytes",
+        type=_non_negative_int,
+        dest="max_result_bytes",
+        default=DEFAULT_MAX_RESULT_BYTES,
+        help=(
+            "Truncate data tool results using an approximate N-byte serialized row budget "
+            f"(0 = unlimited, default {DEFAULT_MAX_RESULT_BYTES})"
+        ),
     )
 
     parser.add_argument(
@@ -141,6 +166,8 @@ def parse_args() -> tuple[dict[str, Any], dict[str, Any]]:
         "prefetch": args.prefetch,
         "exclude_tools": args.exclude_tools,
         "exclude_json_results": args.exclude_json_results,
+        "max_rows": args.max_rows or None,
+        "max_result_bytes": args.max_result_bytes or None,
         "connection_name": getattr(args, "connection_name", None),
         "connections_file": getattr(args, "connections_file", None),
     }
@@ -315,6 +342,8 @@ def main() -> None:
             log_level=server_args["log_level"],
             exclude_tools=server_args["exclude_tools"],
             exclude_json_results=server_args["exclude_json_results"],
+            max_rows=server_args["max_rows"],
+            max_result_bytes=server_args["max_result_bytes"],
         )
     )
 
