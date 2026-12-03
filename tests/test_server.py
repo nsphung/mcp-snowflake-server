@@ -10,7 +10,7 @@ import pytest
 import sqlparse
 from mcp import Client, MCPError, types
 
-from mcp_snowflake_server.db_client import SnowflakeDB
+from mcp_snowflake_server.db_client import QueryResult, SnowflakeDB
 from mcp_snowflake_server.server import (
     Tool,
     _build_exclusion_config,
@@ -52,6 +52,18 @@ _FILE_TRANSFER_QUERIES = [
 def _text(content: _Response) -> str:
     assert isinstance(content, types.TextContent)
     return str(content.text)
+
+
+def _bounded_db(notice: str | None = None) -> MagicMock:
+    db = MagicMock(spec=SnowflakeDB)
+    db.execute_bounded_query = AsyncMock(
+        return_value=QueryResult(rows=[{"RESULT": 1}], data_id="data-id", notice=notice)
+    )
+    return db
+
+
+def _assert_forwarded(db: MagicMock, query: str) -> None:
+    db.execute_bounded_query.assert_awaited_once_with(query, max_rows=None, max_bytes=None)
 
 
 # ── handle_tool_errors decorator ──────────────────────────────────────────────
@@ -263,19 +275,17 @@ async def test_read_query_blocks_write() -> None:
 
 
 async def test_read_query_blocks_grant() -> None:
-    db = MagicMock(spec=SnowflakeDB)
-    db.execute_query = AsyncMock()
+    db = _bounded_db()
     detector = SQLWriteDetector()
     with pytest.raises(ValueError, match="write operations"):
         await handle_read_query(
             {"query": "GRANT SELECT ON TABLE secret TO ROLE analyst"}, db, detector
         )
-    db.execute_query.assert_not_called()
+    db.execute_bounded_query.assert_not_called()
 
 
 async def test_read_query_blocks_select_with_writable_cte() -> None:
-    db = MagicMock(spec=SnowflakeDB)
-    db.execute_query = AsyncMock()
+    db = _bounded_db()
     detector = SQLWriteDetector()
     query = "WITH changed AS (DELETE FROM t RETURNING *) SELECT * FROM changed"
 
@@ -285,7 +295,7 @@ async def test_read_query_blocks_select_with_writable_cte() -> None:
     assert "DELETE" in analysis["write_operations"]
     with pytest.raises(ValueError, match="single SELECT"):
         await handle_read_query({"query": query}, db, detector)
-    db.execute_query.assert_not_called()
+    db.execute_bounded_query.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -301,11 +311,10 @@ async def test_read_query_blocks_select_with_writable_cte() -> None:
     ],
 )
 async def test_read_query_rejects_unsupported_sql_without_execution(query: str) -> None:
-    db = MagicMock(spec=SnowflakeDB)
-    db.execute_query = AsyncMock()
+    db = _bounded_db()
     with pytest.raises(ValueError, match="single SELECT"):
         await handle_read_query({"query": query}, db, SQLWriteDetector())
-    db.execute_query.assert_not_called()
+    db.execute_bounded_query.assert_not_called()
 
 
 @pytest.mark.parametrize("query", _FILE_TRANSFER_QUERIES)
@@ -315,27 +324,24 @@ async def test_read_query_blocks_file_transfers(query: str, form: str) -> None:
         query = f"/* transfer */ {query.lower()}; -- trailing comment"
     elif form == "multiple":
         query = f"SELECT 1; {query};"
-    db = MagicMock(spec=SnowflakeDB)
-    db.execute_query = AsyncMock()
+    db = _bounded_db()
     with pytest.raises(ValueError, match="single SELECT"):
         await handle_read_query({"query": query}, db, SQLWriteDetector())
-    db.execute_query.assert_not_called()
+    db.execute_bounded_query.assert_not_called()
 
 
 @pytest.mark.parametrize("query", ["SELECT GET(v, 'key') FROM t", "SELECT (GET(v, 'key')) FROM t"])
 async def test_read_query_forwards_get_function_unchanged(query: str) -> None:
-    db = MagicMock(spec=SnowflakeDB)
-    db.execute_query = AsyncMock(return_value=([{"RESULT": 1}], "data-id"))
+    db = _bounded_db()
     await handle_read_query({"query": query}, db, SQLWriteDetector())
-    db.execute_query.assert_awaited_once_with(query)
+    _assert_forwarded(db, query)
 
 
 async def test_read_query_forwards_cte_column_list_unchanged() -> None:
-    db = MagicMock(spec=SnowflakeDB)
-    db.execute_query = AsyncMock(return_value=([{"RESULT": 1}], "data-id"))
+    db = _bounded_db()
     query = "WITH x(n) AS (SELECT 1) SELECT * FROM x"
     await handle_read_query({"query": query}, db, SQLWriteDetector())
-    db.execute_query.assert_awaited_once_with(query)
+    _assert_forwarded(db, query)
 
 
 @pytest.mark.parametrize(
@@ -349,29 +355,26 @@ async def test_read_query_forwards_cte_column_list_unchanged() -> None:
     ],
 )
 async def test_read_query_forwards_expanded_reads_unchanged(query: str) -> None:
-    db = MagicMock(spec=SnowflakeDB)
-    db.execute_query = AsyncMock(return_value=([{"RESULT": 1}], "data-id"))
+    db = _bounded_db()
     await handle_read_query({"query": query}, db, SQLWriteDetector())
-    db.execute_query.assert_awaited_once_with(query)
+    _assert_forwarded(db, query)
 
 
 async def test_read_query_forwards_session_context_unchanged() -> None:
-    db = MagicMock(spec=SnowflakeDB)
-    db.execute_query = AsyncMock(return_value=([{"RESULT": 1}], "data-id"))
+    db = _bounded_db()
     query = (
         "SELECT CURRENT_USER(), CURRENT_ROLE(), CURRENT_WAREHOUSE(), "
         "CURRENT_DATABASE(), CURRENT_SCHEMA()"
     )
     await handle_read_query({"query": query}, db, SQLWriteDetector())
-    db.execute_query.assert_awaited_once_with(query)
+    _assert_forwarded(db, query)
 
 
 async def test_read_query_forwards_json_path_unchanged() -> None:
-    db = MagicMock(spec=SnowflakeDB)
-    db.execute_query = AsyncMock(return_value=([{"RESULT": 1}], "data-id"))
+    db = _bounded_db()
     query = "SELECT v:use FROM t"
     await handle_read_query({"query": query}, db, SQLWriteDetector())
-    db.execute_query.assert_awaited_once_with(query)
+    _assert_forwarded(db, query)
 
 
 async def test_read_query_missing_arg_raises() -> None:
@@ -395,6 +398,88 @@ async def test_read_query_exclude_json(fake_db: SnowflakeDB, patched_sql: dict) 
         {"query": "SELECT 1"}, fake_db, detector, exclude_json_results=True
     )
     assert not any(isinstance(r, types.EmbeddedResource) for r in results)
+
+
+async def test_read_query_exclude_json_skips_json_serialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    to_json = MagicMock()
+    monkeypatch.setattr("mcp_snowflake_server.server.to_json", to_json)
+    await handle_read_query(
+        {"query": "SELECT 1"}, _bounded_db(), SQLWriteDetector(), exclude_json_results=True
+    )
+    to_json.assert_not_called()
+
+
+@pytest.mark.parametrize(("exclude_json", "expected_bytes"), [(True, 1000), (False, 500)])
+async def test_read_query_passes_limits(exclude_json: bool, expected_bytes: int) -> None:
+    db = _bounded_db()
+    await handle_read_query(
+        {"query": "SELECT 1"},
+        db,
+        SQLWriteDetector(),
+        exclude_json_results=exclude_json,
+        max_rows=10,
+        max_result_bytes=1000,
+    )
+    db.execute_bounded_query.assert_awaited_once_with(
+        "SELECT 1", max_rows=10, max_bytes=expected_bytes
+    )
+
+
+async def test_read_query_truncation_notice_in_text_and_json() -> None:
+    db = _bounded_db(notice="Result truncated at 1 rows")
+    results = await handle_read_query({"query": "SELECT 1"}, db, SQLWriteDetector())
+    text = _text(results[0])
+    assert text.startswith("truncated: true\nnotice: Result truncated at 1 rows")
+    resource = results[1]
+    assert isinstance(resource, types.EmbeddedResource)
+    assert isinstance(resource.resource, types.TextResourceContents)
+    assert '"truncated": true' in resource.resource.text
+
+
+async def test_read_query_no_notice_when_not_truncated() -> None:
+    results = await handle_read_query({"query": "SELECT 1"}, _bounded_db(), SQLWriteDetector())
+    assert "truncated" not in _text(results[0])
+
+
+async def test_read_query_row_limit_end_to_end(fake_db: SnowflakeDB, patched_sql: dict) -> None:
+    patched_sql["SELECT N"] = lambda s: s.create_dataframe([[i] for i in range(5)], schema=["N"])
+    results = await handle_read_query(
+        {"query": "SELECT N FROM t"}, fake_db, SQLWriteDetector(), max_rows=2
+    )
+    text = _text(results[0])
+    assert "Result truncated at 2 rows (max_rows=2)" in text
+    assert "N: 2" not in text
+
+
+async def test_read_query_row_limit_with_trailing_semicolon(
+    fake_db: SnowflakeDB, patched_sql: dict
+) -> None:
+    patched_sql["SELECT N"] = lambda s: s.create_dataframe([[i] for i in range(3)], schema=["N"])
+    results = await handle_read_query(
+        {"query": "SELECT N FROM t;"}, fake_db, SQLWriteDetector(), max_rows=2
+    )
+    text = _text(results[0])
+    assert "Result truncated at 2 rows (max_rows=2)" in text
+    assert "N: 2" not in text
+
+
+async def test_read_query_byte_limit_end_to_end(fake_db: SnowflakeDB, patched_sql: dict) -> None:
+    patched_sql["SELECT P"] = lambda s: s.create_dataframe(
+        [[i, "x" * 1000] for i in range(3)], schema=["N", "P"]
+    )
+    results = await handle_read_query(
+        {"query": "SELECT P FROM t"},
+        fake_db,
+        SQLWriteDetector(),
+        exclude_json_results=True,
+        max_result_bytes=1500,
+    )
+    assert len(results) == 1
+    text = _text(results[0])
+    assert "Result truncated at 1 rows" in text
+    assert "byte budget=1500" in text
 
 
 # ── handle_append_insight ─────────────────────────────────────────────────────
@@ -639,6 +724,8 @@ async def test_dispatch_tool_call_list_path_passes_exclusion() -> None:
     assert handler.await_count == 1
     assert handler.await_args_list[0].kwargs["exclusion_config"] == exclusion
     assert handler.await_args_list[0].kwargs["exclude_json_results"] is True
+    assert handler.await_args_list[0].kwargs["max_rows"] is None
+    assert handler.await_args_list[0].kwargs["max_result_bytes"] is None
 
 
 # ── _build_server / server.main ──────────────────────────────────────────────
@@ -818,6 +905,7 @@ async def test_server_main_tool_registration_and_exclusions(
 ) -> None:
     db = MagicMock(spec=SnowflakeDB)
     db.execute_query = AsyncMock(return_value=([{"N": 1}], "data-id"))
+    db.execute_bounded_query = AsyncMock()
     server_factory = MagicMock(side_effect=_FakeServer)
 
     @asynccontextmanager
@@ -859,7 +947,7 @@ async def test_server_main_tool_registration_and_exclusions(
             )
             assert result.is_error
             assert "single SELECT" in _text(cast(_Response, result.content[0]))
-            db.execute_query.assert_not_called()
+            db.execute_bounded_query.assert_not_called()
 
     for name, query in (
         ("write_query", "INSERT INTO t VALUES (1)"),

@@ -527,8 +527,17 @@ All connection parameters can also be set as environment variables (`SNOWFLAKE_<
 | `--prefetch` / `--no-prefetch` | —                                | `false`      | Pre-load table schema as `context://table/*` resources (disables `list_tables` / `describe_table`) |
 | `--exclude_tools`              | —                                | `[]`         | Space-separated list of tool names to disable                                                      |
 | `--exclude-json-results`       | —                                | `false`      | Omit embedded JSON resources from responses (reduces context window usage)                         |
+| `--max-rows`                   | —                                | `0`          | Truncate data tool results after N rows, with a `truncated`/`notice` field (`0` = unlimited)       |
+| `--max-result-bytes`           | —                                | `8388608`    | Approximate serialized row budget for data tool results (`0` = unlimited)                          |
 | `--log_dir`                    | —                                | —            | Directory for log file output                                                                      |
 | `--log_level`                  | —                                | `INFO`       | Log verbosity: `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`                                     |
+
+The limits apply to `read_query` and the schema discovery tools, not write tools or prefetching.
+The byte budget sums individually JSON-serialized rows and is halved when embedded JSON is enabled;
+it is not a hard limit on the complete YAML, JSON, or MCP response. Snowflake executes the original
+query and results are fetched in batches, so these limits do not bound query compute or batch memory.
+Use SQL `LIMIT` or filters to reduce query work. Discovery exclusions are applied after truncation,
+so fewer rows than the limit may be returned.
 
 ---
 

@@ -51,7 +51,23 @@ def test_parse_args_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert server_args["allow_write"] is False
     assert server_args["prefetch"] is False
     assert server_args["exclude_tools"] == []
+    assert server_args["max_rows"] is None
+    assert server_args["max_result_bytes"] == 8 * 1024 * 1024
     assert connection_args == {}
+
+
+def test_parse_args_result_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["prog", "--max-rows", "100", "--max-result-bytes", "0"])
+    server_args, connection_args = parse_args()
+    assert server_args["max_rows"] == 100  # noqa: PLR2004
+    assert server_args["max_result_bytes"] is None
+    assert connection_args == {}
+
+
+def test_parse_args_rejects_negative_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["prog", "--max-rows", "-1"])
+    with pytest.raises(SystemExit):
+        parse_args()
 
 
 def test_parse_args_allow_write(monkeypatch: pytest.MonkeyPatch) -> None:

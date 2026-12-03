@@ -3,9 +3,11 @@ import logging
 import time
 from unittest.mock import MagicMock, patch
 
+import pandas as pd
 import pytest
 
 from mcp_snowflake_server.db_client import SnowflakeDB, _validate_identifier
+from mcp_snowflake_server.serialization import to_json
 
 
 # ── _validate_identifier (pure, no session) ──────────────────────────────────
@@ -72,6 +74,102 @@ async def test_execute_query_logs_and_reraises_original_error(
     with caplog.at_level(logging.ERROR, logger="mcp_snowflake_server"):
         with pytest.raises(RuntimeError) as exc_info:
             await db.execute_query("SELECT 1")
+
+    assert exc_info.value is error
+    session.sql.assert_called_once_with("SELECT 1")
+    assert any(
+        record.levelno == logging.ERROR
+        and record.message == 'Database error executing "SELECT 1": query failed'
+        for record in caplog.records
+    )
+
+
+@pytest.mark.parametrize("query", ["SELECT N FROM t;", "SELECT N FROM t ORDER BY N DESC"])
+async def test_execute_bounded_query_preserves_sql_and_row_order(query: str) -> None:
+    db = SnowflakeDB({})
+    session = MagicMock()
+    db.session = session
+    db.auth_time = time.time()
+    frame = session.sql.return_value
+    frame.to_pandas_batches.return_value = iter([pd.DataFrame({"N": [3, 2, 1]})])
+
+    result = await db.execute_bounded_query(query, max_rows=2)
+
+    session.sql.assert_called_once_with(query)
+    frame.limit.assert_not_called()
+    assert result.rows == [{"N": 3}, {"N": 2}]
+    assert result.notice is not None
+    assert "max_rows=2" in result.notice
+
+
+async def test_execute_bounded_query_skips_size_serialization_when_unlimited(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = SnowflakeDB({})
+    session = MagicMock()
+    db.session = session
+    db.auth_time = time.time()
+    session.sql.return_value.to_pandas_batches.return_value = iter([pd.DataFrame({"N": [1]})])
+    to_json = MagicMock()
+    monkeypatch.setattr("mcp_snowflake_server.db_client.to_json", to_json)
+
+    result = await db.execute_bounded_query("SELECT 1")
+
+    assert result.rows == [{"N": 1}]
+    assert result.notice is None
+    to_json.assert_not_called()
+
+
+@pytest.mark.parametrize("count", [0, 1, 2])
+async def test_execute_bounded_query_exact_row_limit_is_not_truncated(count: int) -> None:
+    db = SnowflakeDB({})
+    session = MagicMock()
+    db.session = session
+    db.auth_time = time.time()
+    session.sql.return_value.to_pandas_batches.return_value = iter(
+        [pd.DataFrame({"N": list(range(count))})]
+    )
+
+    result = await db.execute_bounded_query("SELECT N FROM t", max_rows=2)
+
+    assert result.rows == [{"N": i} for i in range(count)]
+    assert result.notice is None
+
+
+async def test_execute_bounded_query_exact_byte_budget_and_next_row() -> None:
+    db = SnowflakeDB({})
+    session = MagicMock()
+    db.session = session
+    db.auth_time = time.time()
+    session.sql.return_value.to_pandas_batches.return_value = iter(
+        [pd.DataFrame({"N": [1]}), pd.DataFrame({"N": [2]})]
+    )
+    budget = len(to_json({"N": 1}))
+
+    result = await db.execute_bounded_query("SELECT N FROM t", max_bytes=budget)
+
+    assert result.rows == [{"N": 1}]
+    assert result.notice is not None
+    assert f"byte budget={budget}" in result.notice
+
+
+@pytest.mark.parametrize("failure_at", ["sql", "to_pandas_batches"])
+async def test_execute_bounded_query_logs_and_reraises_original_error(
+    failure_at: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    db = SnowflakeDB({})
+    session = MagicMock()
+    db.session = session
+    db.auth_time = time.time()
+    error = RuntimeError("query failed")
+    if failure_at == "sql":
+        session.sql.side_effect = error
+    else:
+        session.sql.return_value.to_pandas_batches.side_effect = error
+
+    with caplog.at_level(logging.ERROR, logger="mcp_snowflake_server"):
+        with pytest.raises(RuntimeError) as exc_info:
+            await db.execute_bounded_query("SELECT 1")
 
     assert exc_info.value is error
     session.sql.assert_called_once_with("SELECT 1")

@@ -12,7 +12,7 @@ from mcp import MCPError, types
 from mcp.server import Server, ServerRequestContext
 from pydantic import BaseModel
 
-from .db_client import ConnectionConfig, SnowflakeDB, _validate_identifier
+from .db_client import ConnectionConfig, QueryResult, SnowflakeDB, _validate_identifier
 from .serialization import to_json, to_yaml
 from .write_detector import SQLWriteDetector
 
@@ -21,6 +21,8 @@ type ResponseType = types.TextContent | types.ImageContent | types.EmbeddedResou
 
 # Constant for fully qualified table name parts (database.schema.table)
 FULLY_QUALIFIED_NAME_PARTS = 3
+
+DEFAULT_MAX_RESULT_BYTES = 8 * 1024 * 1024
 
 logging.basicConfig(
     level=logging.INFO,
@@ -57,6 +59,41 @@ class Tool(BaseModel):
     tags: list[str] = []
 
 
+async def _fetch_data(
+    db: SnowflakeDB,
+    query: str,
+    *,
+    exclude_json_results: bool,
+    max_rows: int | None,
+    max_result_bytes: int | None,
+) -> QueryResult:
+    max_bytes = max_result_bytes
+    # YAML text + embedded JSON both carry the rows
+    if max_bytes is not None and not exclude_json_results:
+        max_bytes //= 2
+    return await db.execute_bounded_query(query, max_rows=max_rows, max_bytes=max_bytes)
+
+
+def _data_response(
+    output: dict[str, object], notice: str | None, exclude_json_results: bool
+) -> list[ResponseType]:
+    if notice:
+        output = {"truncated": True, "notice": notice, **output}
+    results: list[ResponseType] = [types.TextContent(type="text", text=to_yaml(output))]
+    if not exclude_json_results:
+        results.append(
+            types.EmbeddedResource(
+                type="resource",
+                resource=types.TextResourceContents(
+                    uri=f"data://{output['data_id']}",
+                    text=to_json(output),
+                    mime_type="application/json",
+                ),
+            )
+        )
+    return results
+
+
 # Tool handlers
 async def handle_list_databases(
     arguments: dict[str, str] | None,
@@ -64,9 +101,18 @@ async def handle_list_databases(
     *_: object,
     exclusion_config: dict[str, list[str]] | None = None,
     exclude_json_results: bool = False,
+    max_rows: int | None = None,
+    max_result_bytes: int | None = None,
 ) -> list[ResponseType]:
     query = "SELECT DATABASE_NAME FROM INFORMATION_SCHEMA.DATABASES"
-    data, data_id = await db.execute_query(query)
+    result = await _fetch_data(
+        db,
+        query,
+        exclude_json_results=exclude_json_results,
+        max_rows=max_rows,
+        max_result_bytes=max_result_bytes,
+    )
+    data, data_id = result.rows, result.data_id
 
     # Filter out excluded databases
     if exclusion_config and "databases" in exclusion_config and exclusion_config["databases"]:
@@ -82,26 +128,12 @@ async def handle_list_databases(
                 filtered_data.append(item)
         data = filtered_data
 
-    output = {
+    output: dict[str, object] = {
         "type": "data",
         "data_id": data_id,
         "data": data,
     }
-    yaml_output = to_yaml(output)
-    json_output = to_json(output)
-    results: list[ResponseType] = [types.TextContent(type="text", text=yaml_output)]
-    if not exclude_json_results:
-        results.append(
-            types.EmbeddedResource(
-                type="resource",
-                resource=types.TextResourceContents(
-                    uri=f"data://{data_id}",
-                    text=json_output,
-                    mime_type="application/json",
-                ),
-            )
-        )
-    return results
+    return _data_response(output, result.notice, exclude_json_results)
 
 
 async def handle_list_schemas(
@@ -110,13 +142,22 @@ async def handle_list_schemas(
     *_: object,
     exclusion_config: dict[str, list[str]] | None = None,
     exclude_json_results: bool = False,
+    max_rows: int | None = None,
+    max_result_bytes: int | None = None,
 ) -> list[ResponseType]:
     if not arguments or "database" not in arguments:
         raise ValueError("Missing required 'database' parameter")
 
     database = _validate_identifier(arguments["database"], "database")
     query = f"SELECT SCHEMA_NAME FROM {database}.INFORMATION_SCHEMA.SCHEMATA"
-    data, data_id = await db.execute_query(query)
+    result = await _fetch_data(
+        db,
+        query,
+        exclude_json_results=exclude_json_results,
+        max_rows=max_rows,
+        max_result_bytes=max_result_bytes,
+    )
+    data, data_id = result.rows, result.data_id
 
     # Filter out excluded schemas
     if exclusion_config and "schemas" in exclusion_config and exclusion_config["schemas"]:
@@ -132,27 +173,13 @@ async def handle_list_schemas(
                 filtered_data.append(item)
         data = filtered_data
 
-    output = {
+    output: dict[str, object] = {
         "type": "data",
         "data_id": data_id,
         "database": database,
         "data": data,
     }
-    yaml_output = to_yaml(output)
-    json_output = to_json(output)
-    results: list[ResponseType] = [types.TextContent(type="text", text=yaml_output)]
-    if not exclude_json_results:
-        results.append(
-            types.EmbeddedResource(
-                type="resource",
-                resource=types.TextResourceContents(
-                    uri=f"data://{data_id}",
-                    text=json_output,
-                    mime_type="application/json",
-                ),
-            )
-        )
-    return results
+    return _data_response(output, result.notice, exclude_json_results)
 
 
 async def handle_list_tables(
@@ -161,6 +188,8 @@ async def handle_list_tables(
     *_: object,
     exclusion_config: dict[str, list[str]] | None = None,
     exclude_json_results: bool = False,
+    max_rows: int | None = None,
+    max_result_bytes: int | None = None,
 ) -> list[ResponseType]:
     if not arguments or "database" not in arguments or "schema" not in arguments:
         raise ValueError("Missing required 'database' and 'schema' parameters")
@@ -173,7 +202,14 @@ async def handle_list_tables(
         FROM {database}.information_schema.tables
         WHERE table_schema = '{schema}'
     """
-    data, data_id = await db.execute_query(query)
+    result = await _fetch_data(
+        db,
+        query,
+        exclude_json_results=exclude_json_results,
+        max_rows=max_rows,
+        max_result_bytes=max_result_bytes,
+    )
+    data, data_id = result.rows, result.data_id
 
     # Filter out excluded tables
     if exclusion_config and "tables" in exclusion_config and exclusion_config["tables"]:
@@ -189,28 +225,14 @@ async def handle_list_tables(
                 filtered_data.append(item)
         data = filtered_data
 
-    output = {
+    output: dict[str, object] = {
         "type": "data",
         "data_id": data_id,
         "database": database,
         "schema": schema,
         "data": data,
     }
-    yaml_output = to_yaml(output)
-    json_output = to_json(output)
-    results: list[ResponseType] = [types.TextContent(type="text", text=yaml_output)]
-    if not exclude_json_results:
-        results.append(
-            types.EmbeddedResource(
-                type="resource",
-                resource=types.TextResourceContents(
-                    uri=f"data://{data_id}",
-                    text=json_output,
-                    mime_type="application/json",
-                ),
-            )
-        )
-    return results
+    return _data_response(output, result.notice, exclude_json_results)
 
 
 async def handle_describe_table(
@@ -218,6 +240,8 @@ async def handle_describe_table(
     db: SnowflakeDB,
     *_: object,
     exclude_json_results: bool = False,
+    max_rows: int | None = None,
+    max_result_bytes: int | None = None,
 ) -> list[ResponseType]:
     if not arguments or "table_name" not in arguments:
         raise ValueError("Missing table_name argument")
@@ -238,31 +262,23 @@ async def handle_describe_table(
         FROM {database_name}.information_schema.columns
         WHERE table_schema = '{schema_name}' AND table_name = '{table_name}'
     """
-    data, data_id = await db.execute_query(query)
+    result = await _fetch_data(
+        db,
+        query,
+        exclude_json_results=exclude_json_results,
+        max_rows=max_rows,
+        max_result_bytes=max_result_bytes,
+    )
 
-    output = {
+    output: dict[str, object] = {
         "type": "data",
-        "data_id": data_id,
+        "data_id": result.data_id,
         "database": database_name,
         "schema": schema_name,
         "table": table_name,
-        "data": data,
+        "data": result.rows,
     }
-    yaml_output = to_yaml(output)
-    json_output = to_json(output)
-    results: list[ResponseType] = [types.TextContent(type="text", text=yaml_output)]
-    if not exclude_json_results:
-        results.append(
-            types.EmbeddedResource(
-                type="resource",
-                resource=types.TextResourceContents(
-                    uri=f"data://{data_id}",
-                    text=json_output,
-                    mime_type="application/json",
-                ),
-            )
-        )
-    return results
+    return _data_response(output, result.notice, exclude_json_results)
 
 
 async def handle_read_query(
@@ -271,6 +287,8 @@ async def handle_read_query(
     write_detector: SQLWriteDetector,
     *_: object,
     exclude_json_results: bool = False,
+    max_rows: int | None = None,
+    max_result_bytes: int | None = None,
 ) -> list[ResponseType]:
     if not arguments or "query" not in arguments:
         raise ValueError("Missing query argument")
@@ -281,28 +299,20 @@ async def handle_read_query(
             "or unsupported functions"
         )
 
-    data, data_id = await db.execute_query(arguments["query"])
+    result = await _fetch_data(
+        db,
+        arguments["query"],
+        exclude_json_results=exclude_json_results,
+        max_rows=max_rows,
+        max_result_bytes=max_result_bytes,
+    )
 
-    output = {
+    output: dict[str, object] = {
         "type": "data",
-        "data_id": data_id,
-        "data": data,
+        "data_id": result.data_id,
+        "data": result.rows,
     }
-    yaml_output = to_yaml(output)
-    json_output = to_json(output)
-    results: list[ResponseType] = [types.TextContent(type="text", text=yaml_output)]
-    if not exclude_json_results:
-        results.append(
-            types.EmbeddedResource(
-                type="resource",
-                resource=types.TextResourceContents(
-                    uri=f"data://{data_id}",
-                    text=json_output,
-                    mime_type="application/json",
-                ),
-            )
-        )
-    return results
+    return _data_response(output, result.notice, exclude_json_results)
 
 
 async def handle_append_insight(
@@ -311,7 +321,7 @@ async def handle_append_insight(
     _: object,
     __: object,
     ctx: ServerRequestContext,
-    exclude_json_results: bool = False,
+    **___: object,
 ) -> list[ResponseType]:
     if not arguments or "insight" not in arguments:
         raise ValueError("Missing insight argument")
@@ -465,6 +475,8 @@ async def _dispatch_tool_call(
     write_detector: SQLWriteDetector,
     ctx: ServerRequestContext,
     exclude_json_results: bool,
+    max_rows: int | None = None,
+    max_result_bytes: int | None = None,
 ) -> list[ResponseType]:
     if name in exclude_tools:
         return [
@@ -482,24 +494,14 @@ async def _dispatch_tool_call(
     except jsonschema.ValidationError as e:
         raise ValueError(f"Invalid arguments: {e.message}") from e
     handler = tool.handler
+    kwargs: dict[str, object] = {
+        "exclude_json_results": exclude_json_results,
+        "max_rows": max_rows,
+        "max_result_bytes": max_result_bytes,
+    }
     if name in ["list_databases", "list_schemas", "list_tables"]:
-        return await handler(
-            arguments,
-            db,
-            write_detector,
-            allow_write,
-            ctx,
-            exclusion_config=exclusion_config,
-            exclude_json_results=exclude_json_results,
-        )
-    return await handler(
-        arguments,
-        db,
-        write_detector,
-        allow_write,
-        ctx,
-        exclude_json_results=exclude_json_results,
-    )
+        kwargs["exclusion_config"] = exclusion_config
+    return await handler(arguments, db, write_detector, allow_write, ctx, **kwargs)
 
 
 def _build_server(
@@ -512,6 +514,8 @@ def _build_server(
     allow_write: bool,
     write_detector: SQLWriteDetector,
     exclude_json_results: bool,
+    max_rows: int | None = None,
+    max_result_bytes: int | None = None,
 ) -> Server:
     async def handle_list_resources(
         ctx: ServerRequestContext, params: types.PaginatedRequestParams | None
@@ -572,6 +576,8 @@ def _build_server(
             write_detector=write_detector,
             ctx=ctx,
             exclude_json_results=exclude_json_results,
+            max_rows=max_rows,
+            max_result_bytes=max_result_bytes,
         )
 
     async def handle_list_tools(
@@ -612,6 +618,8 @@ async def main(
     config_file: str = "runtime_config.json",
     exclude_patterns: dict[str, list[str]] | None = None,
     exclude_json_results: bool = False,
+    max_rows: int | None = None,
+    max_result_bytes: int | None = DEFAULT_MAX_RESULT_BYTES,
 ) -> None:
     if exclude_tools is None:
         exclude_tools = []
@@ -621,6 +629,7 @@ async def main(
     logger.info("Allow write operations: %s", allow_write)
     logger.info("Prefetch table descriptions: %s", prefetch)
     logger.info("Excluded tools: %s", exclude_tools)
+    logger.info("Result limits: max_rows=%s, max_result_bytes=%s", max_rows, max_result_bytes)
 
     exclusion_config = _build_exclusion_config(config_file, exclude_patterns)
     logger.info(f"Exclusion patterns: {exclusion_config}")
@@ -687,7 +696,10 @@ async def main(
         ),
         Tool(
             name="read_query",
-            description="Execute a SELECT query.",
+            description=(
+                "Execute a SELECT query. Large results are truncated (see `truncated`/`notice`); "
+                "use LIMIT, WHERE or fewer columns."
+            ),
             input_schema={
                 "type": "object",
                 "properties": {
@@ -765,6 +777,8 @@ async def main(
         allow_write=allow_write,
         write_detector=write_detector,
         exclude_json_results=exclude_json_results,
+        max_rows=max_rows,
+        max_result_bytes=max_result_bytes,
     )
 
     # Start server
