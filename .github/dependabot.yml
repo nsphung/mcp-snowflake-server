@@ -21,9 +21,17 @@ updates:
     # Space left: 3 PRs of ungrouped major updates. Requires green CI + manual check.
     open-pull-requests-limit: 5
 
-  # These update less often, so we leave them ungrouped.
+    # GitHub Actions: group patch/minor; majors stay individual PRs.
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
       interval: weekly
-    open-pull-requests-limit: 3
+    cooldown:
+      default-days: 7
+    groups:
+      actions-patch:
+        update-types: ["patch"]
+      actions-minor:
+        update-types: ["minor"]
+    # Space left: 3 PRs of ungrouped major updates. Requires green CI + manual check.
+    open-pull-requests-limit: 5
