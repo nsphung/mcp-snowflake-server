@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.16.0](https://github.com/nsphung/mcp-snowflake-server/compare/v0.15.1...v0.16.0) (2026-12-04)
+
+
+### ✨ Features
+
+* Replace sqlparse with sqlglot for SQL parsing and validation ([#179](https://github.com/nsphung/mcp-snowflake-server/issues/179)) ([6b9025b](https://github.com/nsphung/mcp-snowflake-server/commit/6b9025b945473b960a959b666bea8116eed0a310))
+
 ## [0.15.1](https://github.com/nsphung/mcp-snowflake-server/compare/v0.15.0...v0.15.1) (2026-12-04)
 
 
