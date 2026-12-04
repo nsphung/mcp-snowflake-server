@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.16.1](https://github.com/nsphung/mcp-snowflake-server/compare/v0.16.0...v0.16.1) (2026-12-04)
+
+
+### 🧹 Miscellaneous
+
+* **deps:** bump filelock from 4.2.4 to 4.3.0 ([#181](https://github.com/nsphung/mcp-snowflake-server/issues/181)) ([238ed34](https://github.com/nsphung/mcp-snowflake-server/commit/238ed34c288af58a245ae238001e8dc855c66c3b))
+
 ## [0.16.0](https://github.com/nsphung/mcp-snowflake-server/compare/v0.15.1...v0.16.0) (2026-12-04)
 
 
