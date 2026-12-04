@@ -1,3 +1,4 @@
+import asyncio
 import importlib.metadata
 import pathlib
 import tomllib
@@ -819,8 +820,8 @@ async def test_server_main_runs_with_fake_stdio(monkeypatch: pytest.MonkeyPatch)
         def __init__(self, connection_config: dict[str, str]) -> None:
             self.connection_config = connection_config
 
-        def start_init_connection(self) -> None:
-            return None
+        def start_init_connection(self) -> MagicMock:
+            return MagicMock()
 
         def close(self) -> None:
             _FakeDB.closed = True
@@ -845,6 +846,40 @@ async def test_server_main_runs_with_fake_stdio(monkeypatch: pytest.MonkeyPatch)
         exclude_json_results=True,
     )
     assert _FakeDB.closed
+
+
+async def test_server_main_closes_session_when_prefetch_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session_cls = MagicMock()
+    session = session_cls.builder.configs.return_value.create.return_value
+    error = RuntimeError("metadata query failed")
+    session.sql.side_effect = error
+    monkeypatch.setattr("mcp_snowflake_server.db_client.Session", session_cls)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        await server_main(connection_args={"database": "MYDB", "schema": "PUBLIC"}, prefetch=True)
+
+    assert exc_info.value is error
+    session_cls.builder.configs.return_value.create.assert_called_once()
+    session.sql.assert_called_once()
+    session.close.assert_called_once()
+
+
+async def test_server_main_cancels_pending_connection_when_prefetch_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session_cls = MagicMock()
+    monkeypatch.setattr("mcp_snowflake_server.db_client.Session", session_cls)
+
+    with pytest.raises(ValueError, match="Invalid Snowflake identifier"):
+        await server_main(
+            connection_args={"database": "bad-name", "schema": "PUBLIC"}, prefetch=True
+        )
+
+    # let a queued connect run if cancel() regressed
+    await asyncio.sleep(0)
+    session_cls.builder.configs.assert_not_called()
 
 
 @pytest.mark.parametrize(

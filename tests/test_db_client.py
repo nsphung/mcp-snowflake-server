@@ -221,6 +221,39 @@ async def test_expired_during_query_retries_once_on_new_session() -> None:
     new.sql.assert_called_once_with("SELECT 7")
 
 
+@pytest.mark.parametrize("failure_at", ["reconnect", "retry"])
+async def test_expired_retry_failure_logs_and_reraises(
+    failure_at: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    db, old = _mock_db()
+
+    def expire(_q: str) -> None:
+        old.connection.expired = True
+        raise RuntimeError("Authentication token has expired")
+
+    old.sql.side_effect = expire
+    _, new = _mock_db()
+    error = RuntimeError("retry failed")
+
+    with patch("mcp_snowflake_server.db_client.Session") as session_cls:
+        create = session_cls.builder.configs.return_value.create
+        if failure_at == "reconnect":
+            create.side_effect = error
+        else:
+            create.return_value = new
+            new.sql.side_effect = error
+        with caplog.at_level(logging.ERROR, logger="mcp_snowflake_server"):
+            with pytest.raises(Exception) as exc_info:
+                await db.execute_bounded_query("SELECT 7")
+
+    assert "retry failed" in str(exc_info.value)
+    assert any(
+        record.levelno == logging.ERROR
+        and record.message.startswith('Database error retrying "SELECT 7"')
+        for record in caplog.records
+    )
+
+
 async def test_expired_during_write_is_not_retried() -> None:
     db, old = _mock_db()
     error = RuntimeError("Authentication token has expired")

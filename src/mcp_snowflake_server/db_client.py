@@ -125,9 +125,13 @@ class SnowflakeDB:
             # The query may already run server-side when expiry hits during polling; never retry writes.
             if retry and self.session.connection.expired:
                 logger.warning("Snowflake session expired; reconnecting and retrying once")
-                await self._init_database()
-                assert self.session is not None
-                return run(self.session)
+                try:
+                    await self._init_database()
+                    assert self.session is not None
+                    return run(self.session)
+                except Exception as retry_error:
+                    logger.error(f'Database error retrying "{query}": {retry_error}')
+                    raise
             logger.error(f'Database error executing "{query}": {e}')
             raise
 

@@ -635,11 +635,7 @@ async def main(
     logger.info(f"Exclusion patterns: {exclusion_config}")
 
     _connection_args: ConnectionConfig = connection_args if connection_args is not None else {}
-    db = SnowflakeDB(_connection_args)
-    db.start_init_connection()
     write_detector = SQLWriteDetector()
-
-    tables_info = (await prefetch_tables(db, _connection_args)) if prefetch else {}
 
     all_tools = [
         Tool(
@@ -768,25 +764,31 @@ async def main(
 
     logger.info("Allowed tools: %s", [tool.name for tool in allowed_tools])
 
-    server = _build_server(
-        db,
-        tables_info,
-        allowed_tools,
-        exclude_tools,
-        exclusion_config=exclusion_config,
-        allow_write=allow_write,
-        write_detector=write_detector,
-        exclude_json_results=exclude_json_results,
-        max_rows=max_rows,
-        max_result_bytes=max_result_bytes,
-    )
-
-    # Start server
+    db = SnowflakeDB(_connection_args)
+    init_task = db.start_init_connection()
     try:
+        tables_info = (await prefetch_tables(db, _connection_args)) if prefetch else {}
+
+        server = _build_server(
+            db,
+            tables_info,
+            allowed_tools,
+            exclude_tools,
+            exclusion_config=exclusion_config,
+            allow_write=allow_write,
+            write_detector=write_detector,
+            exclude_json_results=exclude_json_results,
+            max_rows=max_rows,
+            max_result_bytes=max_result_bytes,
+        )
+
+        # Start server
         async with mcp.server.stdio.stdio_server() as (read_stream, write_stream):
             logger.info("Server running with stdio transport")
             await server.run(read_stream, write_stream, server.create_initialization_options())
     finally:
+        # No-op once connected; stops a queued connect from opening a session after close().
+        init_task.cancel()
         db.close()
 
 
