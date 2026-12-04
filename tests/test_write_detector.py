@@ -3,40 +3,128 @@ import pytest
 from mcp_snowflake_server.write_detector import SQLWriteDetector
 
 
-# sqlglot checks arity, so these reviewed functions need valid Snowflake arguments.
-_REVIEWED_ARGS = {
-    **dict.fromkeys(("UNIFORM", "NORMAL", "ZIPF"), "1, 10, RANDOM()"),
+_SCALAR_CALL_ARGS = {
     **dict.fromkeys(
-        ("MOD", "POWER", "POW", "BITAND", "BITOR", "BITXOR", "EQUAL_NULL", "CORR")
-        + ("COVAR_POP", "COVAR_SAMP", "MINHASH", "NTH_VALUE"),
-        "1, 2",
+        ("RANDOM", "UUID_STRING", "SYSDATE", "GETDATE", "LOCALTIMESTAMP")
+        + ("CURRENT_ACCOUNT", "CURRENT_REGION", "CURRENT_SESSION", "CURRENT_VERSION"),
+        "",
     ),
+    "UNIFORM": "1, 10, RANDOM()",
+    "NORMAL": "0, 1, RANDOM()",
+    "ZIPF": "1, 10, RANDOM()",
+    "RANDSTR": "5, RANDOM()",
+    **dict.fromkeys(("HASH", "MD5", "MD5_HEX", "SHA1", "SHA1_HEX", "SHA2"), "'abc'"),
+    "SHA2_HEX": "'abc', 256",
+    "MOD": "7, 2",
+    **dict.fromkeys(("POWER", "POW"), "2, 3"),
+    **dict.fromkeys(("DIV0", "DIV0NULL"), "1, 0"),
+    "TRUNC": "1.55, 1",
+    "SIGN": "-1",
+    "LN": "10",
+    "LOG": "10, 100",
+    "EXP": "1",
+    "ZEROIFNULL": "NULL",
+    "NULLIFZERO": "0",
+    "WIDTH_BUCKET": "5, 0, 10, 2",
+    **dict.fromkeys(("BITAND", "BITOR", "BITXOR"), "1, 3"),
     "DECODE": "1, 1, 'a', 'b'",
-    "NVL2": "1, 2, 3",
+    "NVL2": "NULL, 2, 3",
+    "EQUAL_NULL": "1, NULL",
+    "TO_CHAR": "CURRENT_DATE(), 'YYYY-MM-DD'",
+    **dict.fromkeys(("TO_BINARY", "TRY_TO_BINARY"), "'616263', 'HEX'"),
     **dict.fromkeys(
-        ("CHARINDEX", "POSITION", "STARTSWITH", "ENDSWITH", "REGEXP_COUNT", "REGEXP_INSTR"),
-        "'abc', 'a'",
+        ("TO_TIMESTAMP_LTZ", "TO_TIMESTAMP_TZ", "TRY_TO_TIMESTAMP", "TRY_TO_TIMESTAMP_NTZ"),
+        "'2024-01-31 12:00:00'",
     ),
+    "TRY_TO_BOOLEAN": "'true'",
+    "TRY_TO_DECIMAL": "'1.5', 10, 2",
+    "TRY_TO_DOUBLE": "'1.5'",
+    "TRY_TO_TIME": "'12:30:00'",
+    "INITCAP": "'hello world'",
+    **dict.fromkeys(("CHARINDEX", "POSITION"), "'b', 'abc'"),
+    "STARTSWITH": "'abc', 'a'",
+    "ENDSWITH": "'abc', 'c'",
     **dict.fromkeys(("LPAD", "RPAD"), "'a', 3, '0'"),
     "REPEAT": "'a', 3",
+    "REVERSE": "'abc'",
     "TRANSLATE": "'abc', 'a', 'b'",
+    "EDITDISTANCE": "'abc', 'abd'",
+    **dict.fromkeys(("REGEXP_COUNT", "REGEXP_INSTR"), "'abc', 'b'"),
+    "STRTOK": "'a.b', '.', 1",
+    "STRTOK_TO_ARRAY": "'a b', ' '",
+    "ASCII": "'A'",
+    "CONCAT_WS": "',', 'a', 'b'",
+    "SOUNDEX": "'Snowflake'",
+    **dict.fromkeys(("BASE64_ENCODE", "HEX_ENCODE"), "'abc'"),
+    "BASE64_DECODE_STRING": "'YWJj'",
+    "HEX_DECODE_STRING": "'616263'",
+    **dict.fromkeys(("HOUR", "MINUTE", "SECOND"), "CURRENT_TIMESTAMP()"),
+    **dict.fromkeys(
+        ("WEEK", "WEEKOFYEAR", "QUARTER", "DAYOFWEEK", "DAYOFMONTH", "DAYOFYEAR")
+        + ("MONTHNAME", "DAYNAME"),
+        "CURRENT_DATE()",
+    ),
     "ADD_MONTHS": "CURRENT_DATE(), 1",
     **dict.fromkeys(("NEXT_DAY", "PREVIOUS_DAY"), "CURRENT_DATE(), 'MO'"),
+    "DATE_FROM_PARTS": "2024, 1, 31",
+    "TIMESTAMP_FROM_PARTS": "2024, 1, 31, 12, 0, 0",
     **dict.fromkeys(("TIMEADD", "TIMESTAMPADD"), "'hour', 1, CURRENT_TIMESTAMP()"),
     **dict.fromkeys(
         ("TIMEDIFF", "TIMESTAMPDIFF"), "'hour', CURRENT_TIMESTAMP(), CURRENT_TIMESTAMP()"
     ),
     "TIME_SLICE": "CURRENT_TIMESTAMP(), 4, 'HOUR'",
     "CONVERT_TIMEZONE": "'UTC', CURRENT_TIMESTAMP()",
+    "ARRAY_APPEND": "ARRAY_CONSTRUCT(1), 2",
+    "ARRAY_PREPEND": "ARRAY_CONSTRUCT(1), 0",
     **dict.fromkeys(
-        ("CURRENT_ACCOUNT", "CURRENT_REGION", "CURRENT_SESSION", "CURRENT_VERSION"), ""
+        ("ARRAY_CAT", "ARRAY_INTERSECTION", "ARRAYS_OVERLAP"),
+        "ARRAY_CONSTRUCT(1, 2), ARRAY_CONSTRUCT(2, 3)",
     ),
-    "APPROX_PERCENTILE": "1, 0.5",
-    **dict.fromkeys(("ARRAY_APPEND", "ARRAY_PREPEND"), "ARRAY_CONSTRUCT(1), 2"),
+    "ARRAY_COMPACT": "ARRAY_CONSTRUCT(1, NULL)",
+    "ARRAY_FLATTEN": "ARRAY_CONSTRUCT(ARRAY_CONSTRUCT(1), ARRAY_CONSTRUCT(2))",
     "ARRAY_INSERT": "ARRAY_CONSTRUCT(1), 0, 2",
-    "ARRAYS_OVERLAP": "ARRAY_CONSTRUCT(1), ARRAY_CONSTRUCT(2)",
+    **dict.fromkeys(("ARRAY_MAX", "ARRAY_MIN"), "ARRAY_CONSTRUCT(1, 2)"),
+    **dict.fromkeys(("OBJECT_DELETE", "OBJECT_PICK"), "OBJECT_CONSTRUCT('a', 1, 'b', 2), 'a'"),
     "OBJECT_INSERT": "OBJECT_CONSTRUCT('a', 1), 'b', 2",
-    "SPLIT_TO_TABLE": "'a,b', ','",
+    "STRIP_NULL_VALUE": "PARSE_JSON('null')",
+}
+
+_AGGREGATE_CALL_ARGS = {
+    **dict.fromkeys(
+        ("HASH_AGG", "ANY_VALUE", "MODE", "KURTOSIS", "SKEW", "VAR_POP", "VAR_SAMP")
+        + ("VARIANCE_POP", "VARIANCE_SAMP", "STDDEV_POP", "STDDEV_SAMP", "APPROX_TOP_K")
+        + ("HLL", "ARRAY_UNIQUE_AGG"),
+        "v",
+    ),
+    **dict.fromkeys(("BOOLAND_AGG", "BOOLOR_AGG"), "v > 1"),
+    **dict.fromkeys(("CORR", "COVAR_POP", "COVAR_SAMP", "REGR_SLOPE", "REGR_INTERCEPT"), "v, ts"),
+    "APPROX_PERCENTILE": "v, 0.5",
+    "MINHASH": "5, v",
+    "ARRAY_UNION_AGG": "ARRAY_CONSTRUCT(v)",
+}
+
+# Calls that Snowflake only accepts in a table, window or ordered-set context.
+_CONTEXT_CALLS = {
+    **{
+        name: "SELECT {f}() FROM TABLE(GENERATOR(ROWCOUNT => 10))"
+        for name in ("SEQ1", "SEQ2", "SEQ4", "SEQ8")
+    },
+    "GENERATOR": "SELECT * FROM TABLE({f}(ROWCOUNT => 10))",
+    "SPLIT_TO_TABLE": "SELECT * FROM TABLE({f}('a,b', ','))",
+    "PERCENTILE_DISC": "SELECT {f}(0.5) WITHIN GROUP (ORDER BY v) FROM t",
+    "NTILE": "SELECT {f}(4) OVER (ORDER BY v) FROM t",
+    "CUME_DIST": "SELECT {f}() OVER (ORDER BY v) FROM t",
+    "PERCENT_RANK": "SELECT {f}() OVER (ORDER BY v) FROM t",
+    "NTH_VALUE": "SELECT {f}(v, 2) OVER (ORDER BY ts) FROM t",
+    "RATIO_TO_REPORT": "SELECT {f}(v) OVER (PARTITION BY k) FROM t",
+    "CONDITIONAL_TRUE_EVENT": "SELECT {f}(v > 1) OVER (ORDER BY ts) FROM t",
+    "CONDITIONAL_CHANGE_EVENT": "SELECT {f}(v) OVER (ORDER BY ts) FROM t",
+}
+
+_REVIEWED_CALLS = {
+    **{name: f"SELECT {{f}}({args})" for name, args in _SCALAR_CALL_ARGS.items()},
+    **{name: f"SELECT {{f}}({args}) FROM t" for name, args in _AGGREGATE_CALL_ARGS.items()},
+    **_CONTEXT_CALLS,
 }
 
 
@@ -299,6 +387,7 @@ def test_read_policy_ctes_do_not_bypass_call_checks(detector: SQLWriteDetector, 
         "SELECT 1 AS use",
         "SELECT nextval FROM t",
         "SELECT 1 AS nextval",
+        "SELECT nextval.id FROM t AS nextval",
         "WITH x AS (SELECT v:use FROM t) SELECT * FROM x",
         "SELECT (REPLACE('a', 'a', 'b'))",
         "SELECT COUNT(*), UPPER('x') FROM t",
@@ -375,32 +464,6 @@ def test_read_policy_accepts_current_warehouse(detector: SQLWriteDetector, query
         ("DATE_PART", "'year', CURRENT_DATE()"),
         ("LAST_DAY", "CURRENT_DATE()"),
         ("VARIANCE", "1"),
-    ]
-    + [
-        (name, _REVIEWED_ARGS.get(name, "1"))
-        for name in (
-            "RANDOM UNIFORM NORMAL ZIPF RANDSTR UUID_STRING SEQ1 SEQ2 SEQ4 SEQ8 GENERATOR "
-            "HASH HASH_AGG MD5 MD5_HEX SHA1 SHA1_HEX SHA2 SHA2_HEX MOD POWER POW DIV0 "
-            "DIV0NULL TRUNC SIGN LN LOG EXP ZEROIFNULL NULLIFZERO WIDTH_BUCKET BITAND BITOR "
-            "BITXOR DECODE NVL2 EQUAL_NULL TO_CHAR TO_BINARY TO_TIMESTAMP_LTZ TO_TIMESTAMP_TZ "
-            "TRY_TO_BOOLEAN TRY_TO_DECIMAL TRY_TO_DOUBLE TRY_TO_TIMESTAMP TRY_TO_TIMESTAMP_NTZ "
-            "TRY_TO_TIME TRY_TO_BINARY INITCAP CHARINDEX POSITION STARTSWITH ENDSWITH LPAD "
-            "RPAD REPEAT REVERSE TRANSLATE EDITDISTANCE REGEXP_COUNT REGEXP_INSTR STRTOK "
-            "STRTOK_TO_ARRAY ASCII CONCAT_WS SOUNDEX BASE64_ENCODE BASE64_DECODE_STRING "
-            "HEX_ENCODE HEX_DECODE_STRING HOUR MINUTE SECOND WEEK WEEKOFYEAR QUARTER "
-            "DAYOFWEEK DAYOFMONTH DAYOFYEAR MONTHNAME DAYNAME ADD_MONTHS NEXT_DAY PREVIOUS_DAY "
-            "DATE_FROM_PARTS TIMESTAMP_FROM_PARTS TIMEADD TIMEDIFF TIMESTAMPADD TIMESTAMPDIFF "
-            "TIME_SLICE CONVERT_TIMEZONE SYSDATE GETDATE LOCALTIMESTAMP CURRENT_ACCOUNT "
-            "CURRENT_REGION CURRENT_SESSION CURRENT_VERSION "
-            "ANY_VALUE BOOLAND_AGG BOOLOR_AGG MODE CORR COVAR_POP COVAR_SAMP REGR_SLOPE "
-            "REGR_INTERCEPT KURTOSIS SKEW VAR_POP VAR_SAMP VARIANCE_POP VARIANCE_SAMP "
-            "STDDEV_POP STDDEV_SAMP APPROX_PERCENTILE APPROX_TOP_K HLL MINHASH PERCENTILE_DISC "
-            "NTILE CUME_DIST PERCENT_RANK NTH_VALUE RATIO_TO_REPORT CONDITIONAL_TRUE_EVENT "
-            "CONDITIONAL_CHANGE_EVENT ARRAY_APPEND ARRAY_CAT ARRAY_COMPACT ARRAY_FLATTEN "
-            "ARRAY_INSERT ARRAY_INTERSECTION ARRAY_MAX ARRAY_MIN ARRAY_PREPEND ARRAY_UNION_AGG "
-            "ARRAY_UNIQUE_AGG ARRAYS_OVERLAP OBJECT_DELETE OBJECT_INSERT OBJECT_PICK "
-            "STRIP_NULL_VALUE SPLIT_TO_TABLE"
-        ).split()
     ],
 )
 @pytest.mark.parametrize("lowercase", [False, True])
@@ -409,6 +472,15 @@ def test_read_policy_accepts_reviewed_functions(
 ) -> None:
     name = function.lower() if lowercase else function
     assert detector.is_allowed_read_query(f"SELECT {name}({arguments})") is True
+
+
+@pytest.mark.parametrize(("function", "query"), _REVIEWED_CALLS.items())
+@pytest.mark.parametrize("lowercase", [False, True])
+def test_read_policy_accepts_reviewed_function_calls(
+    detector: SQLWriteDetector, function: str, query: str, lowercase: bool
+) -> None:
+    name = function.lower() if lowercase else function
+    assert detector.is_allowed_read_query(query.format(f=name)) is True
 
 
 @pytest.mark.parametrize(

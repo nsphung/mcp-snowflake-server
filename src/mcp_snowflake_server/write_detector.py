@@ -109,7 +109,7 @@ def _allowed_func_types() -> frozenset[type[exp.Func]]:
 
 
 _ALLOWED_FUNC_TYPES = _allowed_func_types() | frozenset(
-    (exp.StrToTime, exp.TsOrDsToDate, exp.TsOrDsToTime, exp.StarMap, exp.DateTrunc)
+    (exp.StrToTime, exp.TimeToStr, exp.TsOrDsToDate, exp.TsOrDsToTime, exp.StarMap, exp.DateTrunc)
 )
 
 
@@ -224,10 +224,8 @@ class SQLWriteDetector:
         """Return the first call outside the read policy, or None."""
         # NEXTVAL mutates sequence state even though it does not use function syntax.
         if any(
-            ident.name.upper() == "NEXTVAL"
-            and isinstance(ident.parent, exp.Column)
-            and bool(ident.parent.table)
-            for ident in root.find_all(exp.Identifier)
+            column.name.upper() == "NEXTVAL" and bool(column.table)
+            for column in root.find_all(exp.Column)
         ):
             return "NEXTVAL"
         token_call = SQLWriteDetector._unsupported_token_call(sql_query, root)
