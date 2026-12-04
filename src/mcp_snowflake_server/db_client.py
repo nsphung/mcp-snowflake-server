@@ -3,6 +3,7 @@ import logging
 import re
 import uuid
 from collections.abc import Callable
+from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import date, datetime, time as time_
 from decimal import Decimal
@@ -79,10 +80,27 @@ class SnowflakeDB:
 
     async def _init_database(self) -> None:
         """Initialize connection to the Snowflake database"""
+        attempt: Future[Session] = Future()
+
+        def connect() -> None:
+            try:
+                attempt.set_result(Session.builder.configs(self.connection_config).create())
+            except Exception as e:
+                attempt.set_exception(e)
+
+        def close_cancelled_connection(attempt: Future[Session]) -> None:
+            try:
+                attempt.result().close()
+            except Exception as e:
+                logger.warning(f"Failed to clean up cancelled Snowflake connection: {e}")
+
         try:
-            session = await asyncio.to_thread(
-                Session.builder.configs(self.connection_config).create
-            )
+            await asyncio.to_thread(connect)
+            session = attempt.result()
+        except asyncio.CancelledError:
+            # Keep cleanup in the worker even if the event loop shuts down.
+            attempt.add_done_callback(close_cancelled_connection)
+            raise
         except Exception as e:
             raise ValueError(f"Failed to connect to Snowflake database: {e}")
         self.close()

@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import threading
+from collections.abc import Callable
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
@@ -334,6 +335,96 @@ async def test_init_database_failure_keeps_old_session() -> None:
             await db._init_database()
     old.close.assert_not_called()
     assert db.session is old
+
+
+@pytest.mark.parametrize("outcome", ["success", "connect_error", "close_error"])
+@pytest.mark.parametrize("reconnect", [False, True])
+async def test_cancelled_connection_cleans_up_late_result(
+    outcome: str, reconnect: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    db, old = _mock_db()
+    old.connection.expired = True
+    new = MagicMock()
+    if outcome == "close_error":
+        new.close.side_effect = RuntimeError("close failed")
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    finished = asyncio.Event()
+    release = threading.Event()
+    to_thread = asyncio.to_thread
+
+    def create() -> MagicMock:
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(timeout=5)
+        if outcome == "connect_error":
+            raise RuntimeError("login failed")
+        return new
+
+    async def tracked_to_thread(func: Callable[[], object]) -> object:
+        def run() -> object:
+            try:
+                return func()
+            finally:
+                loop.call_soon_threadsafe(finished.set)
+
+        return await to_thread(run)
+
+    with (
+        patch("mcp_snowflake_server.db_client.Session") as session_cls,
+        patch("mcp_snowflake_server.db_client.asyncio.to_thread", tracked_to_thread),
+    ):
+        session_cls.builder.configs.return_value.create.side_effect = create
+        task = (
+            asyncio.create_task(db.execute_query("SELECT 1"))
+            if reconnect
+            else db.start_init_connection()
+        )
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+            assert db.session is old
+            old.close.assert_not_called()
+            db.close()
+        finally:
+            release.set()
+            await asyncio.wait_for(finished.wait(), timeout=5)
+
+    assert db.session is None
+    if outcome == "connect_error":
+        new.close.assert_not_called()
+        assert "login failed" in caplog.text
+    else:
+        new.close.assert_called_once()
+        if outcome == "close_error":
+            assert "close failed" in caplog.text
+
+
+def test_cancelled_connection_is_closed_during_loop_shutdown() -> None:
+    db = SnowflakeDB({})
+    new = MagicMock()
+    release = threading.Event()
+
+    async def main() -> None:
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+
+        def create() -> MagicMock:
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(timeout=5)
+            return new
+
+        with patch("mcp_snowflake_server.db_client.Session") as session_cls:
+            session_cls.builder.configs.return_value.create.side_effect = create
+            task = db.start_init_connection()
+            task.add_done_callback(lambda _: release.set())
+            await asyncio.wait_for(started.wait(), timeout=5)
+
+    asyncio.run(main())
+
+    new.close.assert_called_once()
+    assert db.session is None
 
 
 # ── get_memo / add_insight ────────────────────────────────────────────────────
