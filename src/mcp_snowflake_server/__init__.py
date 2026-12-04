@@ -186,11 +186,18 @@ def parse_args() -> tuple[dict[str, Any], dict[str, Any]]:
 def _connection_args_from_env() -> dict[str, Any]:
     """Build a connection-args dict from SNOWFLAKE_* environment variables."""
     default_connection_args = snowflake.connector.connection.DEFAULT_CONFIGURATION
-    args: dict[str, Any] = {
-        k: os.getenv("SNOWFLAKE_" + k.upper())
-        for k in default_connection_args
-        if os.getenv("SNOWFLAKE_" + k.upper()) is not None
-    }
+    args: dict[str, Any] = {}
+    for k, (_, types) in default_connection_args.items():
+        value = os.getenv("SNOWFLAKE_" + k.upper())
+        if value is None:
+            continue
+        # The connector only warns on str and checks truthiness, so "false" would mean True.
+        is_bool = bool in (types if isinstance(types, tuple) else (types,))
+        normalized = value.strip().lower()
+        if is_bool and normalized in {"true", "false"}:
+            args[k] = normalized == "true"
+        else:
+            args[k] = value
 
     # Keys not in DEFAULT_CONFIGURATION that require explicit handling
     _optional_extras = {

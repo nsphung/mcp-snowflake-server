@@ -5,7 +5,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from mcp_snowflake_server import load_connection_from_toml, main, parse_args
+from mcp_snowflake_server import (
+    _connection_args_from_env,
+    load_connection_from_toml,
+    main,
+    parse_args,
+)
 
 
 def write_toml(path: pathlib.Path, content: str) -> None:
@@ -219,6 +224,19 @@ def test_main_uses_toml_precedence_and_runs_server(
     assert connection_args["schema"] == "TOML_SCHEMA"
     assert connection_args["user"] == "toml_user"
     assert connection_args["ocsp_fail_open"] is True
+
+
+@pytest.mark.parametrize(
+    "raw,expected", [("false", False), ("FALSE", False), (" false ", False), ("true", True)]
+)
+def test_env_bool_params_are_coerced(
+    monkeypatch: pytest.MonkeyPatch, raw: str, expected: bool
+) -> None:
+    monkeypatch.setenv("SNOWFLAKE_CLIENT_SESSION_KEEP_ALIVE", raw)
+    monkeypatch.setenv("SNOWFLAKE_DATABASE", "true")
+    args = _connection_args_from_env()
+    assert args["client_session_keep_alive"] is expected
+    assert args["database"] == "true"
 
 
 def test_main_missing_authenticator_defaults_to_snowflake(
