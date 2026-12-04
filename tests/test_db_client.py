@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import pandas as pd
 import pytest
+from snowflake.snowpark.exceptions import SnowparkSQLException
 
 from mcp_snowflake_server.db_client import SnowflakeDB, _validate_identifier
 from mcp_snowflake_server.serialization import to_json
@@ -223,6 +224,29 @@ async def test_expired_during_query_retries_once_on_new_session() -> None:
     new.sql.assert_called_once_with("SELECT 7")
 
 
+@pytest.mark.parametrize("retry", [True, False])
+async def test_failed_token_renewal_marks_session_expired(retry: bool) -> None:
+    db, old = _mock_db()
+    old.sql.side_effect = SnowparkSQLException("Master token expired", sql_error_code=390114)
+    _, new = _mock_db()
+    new.sql.return_value.to_pandas_batches.return_value = [pd.DataFrame({"N": [7]})]
+    new.sql.return_value.to_pandas.return_value = pd.DataFrame({"N": [7]})
+
+    with patch("mcp_snowflake_server.db_client.Session") as session_cls:
+        session_cls.builder.configs.return_value.create.return_value = new
+        if retry:
+            assert (await db.execute_bounded_query("SELECT 7")).rows == [{"N": 7}]
+        else:
+            with pytest.raises(SnowparkSQLException):
+                await db.execute_query("INSERT INTO t VALUES (7)")
+            session_cls.builder.configs.assert_not_called()
+            rows, _ = await db.execute_query("INSERT INTO t VALUES (7)")
+            assert rows == [{"N": 7}]
+
+    old.close.assert_called_once()
+    assert db.session is new
+
+
 async def test_concurrent_expired_reads_reconnect_once_and_both_retry() -> None:
     db, old = _mock_db()
     both_running = threading.Barrier(2, timeout=5)
@@ -322,7 +346,7 @@ async def test_init_database_sets_session(config: dict[str, str]) -> None:
         mock_session_cls.builder = mock_builder
         await db._init_database()
 
-    mock_builder.configs.assert_called_once_with(config)
+    mock_builder.configs.assert_called_once_with({"client_session_keep_alive": True, **config})
     mock_session.sql.assert_not_called()
     assert db.session is mock_session
 

@@ -250,7 +250,7 @@ SNOWFLAKE_AUTHENTICATOR="externalbrowser"
 
 Or in a TOML connection entry: `authenticator = "externalbrowser"`
 
-For long-running servers, add `client_session_keep_alive = true` to the TOML entry so the session (and its login) stays valid while idle.
+The server sets `client_session_keep_alive = true` by default so the session (and its login) stays valid while idle; set it to `false` in the TOML entry to opt out.
 
 ### OAuth 2.0 Client Credentials
 

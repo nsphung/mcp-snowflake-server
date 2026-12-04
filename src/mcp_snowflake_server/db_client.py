@@ -53,6 +53,9 @@ class QueryResult:
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*$")
 
+# Master token not found / expired / invalid: only a new login helps.
+_MASTER_TOKEN_DEAD_CODES = {390113, 390114, 390115}
+
 
 def _validate_identifier(name: str, label: str) -> str:
     """Validate and uppercase a Snowflake SQL identifier to prevent injection."""
@@ -72,7 +75,8 @@ logger = logging.getLogger("mcp_snowflake_server")
 
 class SnowflakeDB:
     def __init__(self, connection_config: ConnectionConfig) -> None:
-        self.connection_config = connection_config
+        # Heartbeat keeps the login valid while idle, so writes don't fail after a long pause.
+        self.connection_config = {"client_session_keep_alive": True, **connection_config}
         self.session: Session | None = None
         self.insights: list[str] = []
         self.init_task: asyncio.Task[None] | None = None  # To store the task reference
@@ -147,6 +151,9 @@ class SnowflakeDB:
         try:
             return await asyncio.to_thread(run, session)
         except Exception as e:
+            # The connector leaves `expired` unset when renewing the session token fails.
+            if getattr(e, "sql_error_code", None) in _MASTER_TOKEN_DEAD_CODES:
+                session.connection.expired = True
             # The query may already run server-side when expiry hits during polling; never retry writes.
             if retry and session.connection.expired:
                 logger.warning("Snowflake session expired; reconnecting and retrying once")
