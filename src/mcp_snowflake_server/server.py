@@ -293,11 +293,9 @@ async def handle_read_query(
     if not arguments or "query" not in arguments:
         raise ValueError("Missing query argument")
 
-    if not write_detector.is_allowed_read_query(arguments["query"]):
-        raise ValueError(
-            "Calls to read_query must be a single SELECT without write operations "
-            "or unsupported functions"
-        )
+    rejection = write_detector.read_query_rejection(arguments["query"])
+    if rejection is not None:
+        raise ValueError(f"Calls to read_query {rejection}")
 
     result = await _fetch_data(
         db,

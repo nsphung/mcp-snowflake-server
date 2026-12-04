@@ -66,7 +66,7 @@
 2. Attempt: `DROP TABLE test` via `read_query`
 3. Attempt: `UPDATE test SET x = 1` via `read_query`
 
-**Expected**: All attempts return an error: "Calls to read_query should not contain write operations".
+**Expected**: All attempts return an error: "Calls to read_query must be a single SELECT without write operations (found: ...)".
 
 ### Scenario 6: Complex Data Types
 

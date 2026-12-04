@@ -8,7 +8,6 @@ from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-import sqlparse
 from mcp import Client, MCPError, types
 
 from mcp_snowflake_server.db_client import QueryResult, SnowflakeDB
@@ -50,7 +49,7 @@ _FILE_TRANSFER_QUERIES = [
 ]
 
 
-def _text(content: _Response) -> str:
+def _text(content: types.ContentBlock) -> str:
     assert isinstance(content, types.TextContent)
     return str(content.text)
 
@@ -290,7 +289,6 @@ async def test_read_query_blocks_select_with_writable_cte() -> None:
     detector = SQLWriteDetector()
     query = "WITH changed AS (DELETE FROM t RETURNING *) SELECT * FROM changed"
 
-    assert sqlparse.parse(query)[0].get_type() == "SELECT"
     analysis = detector.analyze_query(query)
     assert analysis["has_cte_write"] is True
     assert "DELETE" in analysis["write_operations"]
@@ -306,6 +304,10 @@ async def test_read_query_blocks_select_with_writable_cte() -> None:
         "REMOVE @mystage",
         "SELECT SYSTEM$CANCEL_QUERY('query-id')",
         "SELECT unknown_udf(1)",
+        "SELECT STRING_AGG('a', ',')",
+        "SELECT TRY_CONVERT('1', NUMBER) FROM (SELECT 2 AS NUMBER)",
+        "SELECT db.schema.exists(SELECT 1)",
+        "SELECT * INTO t2 FROM t",
         "SELECT db.public.lateral(1)",
         "WITH x(n) AS (SELECT db.public.lateral(1)) SELECT * FROM x",
         "SELECT 1; USE ROLE ACCOUNTADMIN",
@@ -353,6 +355,8 @@ async def test_read_query_forwards_cte_column_list_unchanged() -> None:
         "WHERE BB_ID IS NOT NULL LIMIT 5",
         "SELECT v, TYPEOF(v) AS json_type, OBJECT_KEYS(v) AS top_level_keys "
         "FROM db.schema.t WHERE v IS NOT NULL LIMIT 5",
+        "SELECT EXISTS (SELECT 1)",
+        "SELECT TO_DATE('2024-01-01', 'YYYY-MM-DD')",
     ],
 )
 async def test_read_query_forwards_expanded_reads_unchanged(query: str) -> None:
