@@ -75,11 +75,14 @@ class SnowflakeDB:
         self.session: Session | None = None
         self.insights: list[str] = []
         self.init_task: asyncio.Task[None] | None = None  # To store the task reference
+        self._connect_lock = asyncio.Lock()
 
     async def _init_database(self) -> None:
         """Initialize connection to the Snowflake database"""
         try:
-            session = Session.builder.configs(self.connection_config).create()
+            session = await asyncio.to_thread(
+                Session.builder.configs(self.connection_config).create
+            )
         except Exception as e:
             raise ValueError(f"Failed to connect to Snowflake database: {e}")
         self.close()
@@ -107,8 +110,11 @@ class SnowflakeDB:
         if self.init_task and not self.init_task.done():
             await self.init_task
         # The connector renews session tokens itself; rebuild only a dead session.
-        elif self.session is None or self._session_is_dead():
-            await self._init_database()
+        else:
+            # Lock so concurrent callers reconnect once and never close each other's new session.
+            async with self._connect_lock:
+                if self.session is None or self._session_is_dead():
+                    await self._init_database()
 
     def _session_is_dead(self) -> bool:
         assert self.session is not None
@@ -118,17 +124,18 @@ class SnowflakeDB:
     async def _run[T](self, query: str, run: Callable[[Session], T], retry: bool) -> T:
         await self._ensure_session()
         logger.debug(f"Executing query: {query}")
-        assert self.session is not None
+        session = self.session
+        assert session is not None
         try:
-            return run(self.session)
+            return await asyncio.to_thread(run, session)
         except Exception as e:
             # The query may already run server-side when expiry hits during polling; never retry writes.
-            if retry and self.session.connection.expired:
+            if retry and session.connection.expired:
                 logger.warning("Snowflake session expired; reconnecting and retrying once")
                 try:
-                    await self._init_database()
+                    await self._ensure_session()
                     assert self.session is not None
-                    return run(self.session)
+                    return await asyncio.to_thread(run, self.session)
                 except Exception as retry_error:
                     logger.error(f'Database error retrying "{query}": {retry_error}')
                     raise

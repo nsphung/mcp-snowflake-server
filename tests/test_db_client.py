@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import threading
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
@@ -219,6 +220,31 @@ async def test_expired_during_query_retries_once_on_new_session() -> None:
     assert result.rows == [{"N": 7}]
     old.close.assert_called_once()
     new.sql.assert_called_once_with("SELECT 7")
+
+
+async def test_concurrent_expired_reads_reconnect_once_and_both_retry() -> None:
+    db, old = _mock_db()
+    both_running = threading.Barrier(2, timeout=5)
+
+    def expire(_q: str) -> None:
+        both_running.wait()
+        old.connection.expired = True
+        raise RuntimeError("Authentication token has expired")
+
+    old.sql.side_effect = expire
+    _, new = _mock_db()
+    new.sql.return_value.to_pandas_batches.return_value = [pd.DataFrame({"N": [7]})]
+
+    with patch("mcp_snowflake_server.db_client.Session") as session_cls:
+        session_cls.builder.configs.return_value.create.return_value = new
+        results = await asyncio.gather(
+            db.execute_bounded_query("SELECT 7"), db.execute_bounded_query("SELECT 7")
+        )
+
+    assert [r.rows for r in results] == [[{"N": 7}], [{"N": 7}]]
+    session_cls.builder.configs.return_value.create.assert_called_once()
+    old.close.assert_called_once()
+    new.close.assert_not_called()
 
 
 @pytest.mark.parametrize("failure_at", ["reconnect", "retry"])
