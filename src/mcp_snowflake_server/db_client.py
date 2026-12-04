@@ -53,8 +53,8 @@ class QueryResult:
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*$")
 
-# Master token not found / expired / invalid: only a new login helps.
-_MASTER_TOKEN_DEAD_CODES = {390113, 390114, 390115}
+# Session lost or master token not found / expired / invalid: a new login is needed.
+_SESSION_LOST_CODES = {390112, 390113, 390114, 390115}
 
 
 def _validate_identifier(name: str, label: str) -> str:
@@ -151,16 +151,15 @@ class SnowflakeDB:
         try:
             return await asyncio.to_thread(run, session)
         except Exception as e:
-            # The connector leaves `expired` unset when renewing the session token fails.
-            if getattr(e, "sql_error_code", None) in _MASTER_TOKEN_DEAD_CODES:
+            # Session-loss errors can leave an open connection with `expired` unset.
+            code = getattr(e, "sql_error_code", None) or getattr(e, "errno", None)
+            if code in _SESSION_LOST_CODES:
                 session.connection.expired = True
             # The query may already run server-side when expiry hits during polling; never retry writes.
             if retry and session.connection.expired:
                 logger.warning("Snowflake session expired; reconnecting and retrying once")
                 try:
-                    await self._ensure_session()
-                    assert self.session is not None
-                    return await asyncio.to_thread(run, self.session)
+                    return await self._run(query, run, retry=False)
                 except Exception as retry_error:
                     logger.error(f'Database error retrying "{query}": {retry_error}')
                     raise

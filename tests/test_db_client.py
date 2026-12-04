@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import pandas as pd
 import pytest
+from snowflake.connector.errors import OperationalError
 from snowflake.snowpark.exceptions import SnowparkSQLException
 
 from mcp_snowflake_server.db_client import SnowflakeDB, _validate_identifier
@@ -225,9 +226,18 @@ async def test_expired_during_query_retries_once_on_new_session() -> None:
 
 
 @pytest.mark.parametrize("retry", [True, False])
-async def test_failed_token_renewal_marks_session_expired(retry: bool) -> None:
+@pytest.mark.parametrize("code", [390112, 390113, 390114, 390115])
+@pytest.mark.parametrize("connector_error", [True, False])
+async def test_failed_token_renewal_marks_session_expired(
+    retry: bool, code: int, connector_error: bool
+) -> None:
     db, old = _mock_db()
-    old.sql.side_effect = SnowparkSQLException("Master token expired", sql_error_code=390114)
+    error = (
+        OperationalError("Session lost", errno=code)
+        if connector_error
+        else SnowparkSQLException("Session lost", sql_error_code=code)
+    )
+    old.sql.side_effect = error
     _, new = _mock_db()
     new.sql.return_value.to_pandas_batches.return_value = [pd.DataFrame({"N": [7]})]
     new.sql.return_value.to_pandas.return_value = pd.DataFrame({"N": [7]})
@@ -237,13 +247,42 @@ async def test_failed_token_renewal_marks_session_expired(retry: bool) -> None:
         if retry:
             assert (await db.execute_bounded_query("SELECT 7")).rows == [{"N": 7}]
         else:
-            with pytest.raises(SnowparkSQLException):
+            with pytest.raises(type(error)) as exc_info:
                 await db.execute_query("INSERT INTO t VALUES (7)")
+            assert exc_info.value is error
+            old.sql.assert_called_once_with("INSERT INTO t VALUES (7)")
             session_cls.builder.configs.assert_not_called()
-            rows, _ = await db.execute_query("INSERT INTO t VALUES (7)")
+            rows, _ = await db.execute_query("SELECT 7")
             assert rows == [{"N": 7}]
 
     old.close.assert_called_once()
+    assert db.session is new
+
+
+async def test_session_lost_during_retry_is_replaced_before_next_query() -> None:
+    db, old = _mock_db()
+    old.sql.side_effect = SnowparkSQLException("Session lost", sql_error_code=390114)
+    _, failed_retry = _mock_db()
+    error = SnowparkSQLException("Session lost again", sql_error_code=390113)
+    failed_retry.sql.side_effect = error
+    _, new = _mock_db()
+    new.sql.return_value.to_pandas_batches.return_value = [pd.DataFrame({"N": [7]})]
+
+    with patch("mcp_snowflake_server.db_client.Session") as session_cls:
+        create = session_cls.builder.configs.return_value.create
+        create.side_effect = [failed_retry, new]
+        with pytest.raises(SnowparkSQLException) as exc_info:
+            await db.execute_bounded_query("SELECT 7")
+        assert exc_info.value is error
+        create.assert_called_once()
+        assert failed_retry.connection.expired is True
+        failed_retry.sql.assert_called_once_with("SELECT 7")
+
+        assert (await db.execute_bounded_query("SELECT 7")).rows == [{"N": 7}]
+
+    old.close.assert_called_once()
+    failed_retry.sql.assert_called_once_with("SELECT 7")
+    failed_retry.close.assert_called_once()
     assert db.session is new
 
 
