@@ -250,6 +250,8 @@ SNOWFLAKE_AUTHENTICATOR="externalbrowser"
 
 Or in a TOML connection entry: `authenticator = "externalbrowser"`
 
+For long-running servers, add `client_session_keep_alive = true` to the TOML entry so the session (and its login) stays valid while idle.
+
 ### OAuth 2.0 Client Credentials
 
 Use the [OAuth 2.0 client credentials flow](https://docs.snowflake.com/en/developer-guide/python-connector/python-connector-connect#using-oauth) to authenticate with a client ID and secret (no user interaction required):

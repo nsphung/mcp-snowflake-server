@@ -1,6 +1,5 @@
 import asyncio
 import logging
-import time
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
@@ -8,6 +7,16 @@ import pytest
 
 from mcp_snowflake_server.db_client import SnowflakeDB, _validate_identifier
 from mcp_snowflake_server.serialization import to_json
+
+
+def _mock_db() -> tuple[SnowflakeDB, MagicMock]:
+    """SnowflakeDB with a live-looking MagicMock session."""
+    db = SnowflakeDB({})
+    session = MagicMock()
+    session.connection.is_closed.return_value = False
+    session.connection.expired = False
+    db.session = session
+    return db, session
 
 
 # ── _validate_identifier (pure, no session) ──────────────────────────────────
@@ -61,10 +70,7 @@ async def test_execute_query_multi_rows(
 async def test_execute_query_logs_and_reraises_original_error(
     failure_at: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    db = SnowflakeDB({})
-    session = MagicMock()
-    db.session = session
-    db.auth_time = time.time()
+    db, session = _mock_db()
     error = RuntimeError("query failed")
     if failure_at == "sql":
         session.sql.side_effect = error
@@ -86,10 +92,7 @@ async def test_execute_query_logs_and_reraises_original_error(
 
 @pytest.mark.parametrize("query", ["SELECT N FROM t;", "SELECT N FROM t ORDER BY N DESC"])
 async def test_execute_bounded_query_preserves_sql_and_row_order(query: str) -> None:
-    db = SnowflakeDB({})
-    session = MagicMock()
-    db.session = session
-    db.auth_time = time.time()
+    db, session = _mock_db()
     frame = session.sql.return_value
     frame.to_pandas_batches.return_value = iter([pd.DataFrame({"N": [3, 2, 1]})])
 
@@ -105,10 +108,7 @@ async def test_execute_bounded_query_preserves_sql_and_row_order(query: str) -> 
 async def test_execute_bounded_query_skips_size_serialization_when_unlimited(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    db = SnowflakeDB({})
-    session = MagicMock()
-    db.session = session
-    db.auth_time = time.time()
+    db, session = _mock_db()
     session.sql.return_value.to_pandas_batches.return_value = iter([pd.DataFrame({"N": [1]})])
     to_json = MagicMock()
     monkeypatch.setattr("mcp_snowflake_server.db_client.to_json", to_json)
@@ -122,10 +122,7 @@ async def test_execute_bounded_query_skips_size_serialization_when_unlimited(
 
 @pytest.mark.parametrize("count", [0, 1, 2])
 async def test_execute_bounded_query_exact_row_limit_is_not_truncated(count: int) -> None:
-    db = SnowflakeDB({})
-    session = MagicMock()
-    db.session = session
-    db.auth_time = time.time()
+    db, session = _mock_db()
     session.sql.return_value.to_pandas_batches.return_value = iter(
         [pd.DataFrame({"N": list(range(count))})]
     )
@@ -137,10 +134,7 @@ async def test_execute_bounded_query_exact_row_limit_is_not_truncated(count: int
 
 
 async def test_execute_bounded_query_exact_byte_budget_and_next_row() -> None:
-    db = SnowflakeDB({})
-    session = MagicMock()
-    db.session = session
-    db.auth_time = time.time()
+    db, session = _mock_db()
     session.sql.return_value.to_pandas_batches.return_value = iter(
         [pd.DataFrame({"N": [1]}), pd.DataFrame({"N": [2]})]
     )
@@ -157,10 +151,7 @@ async def test_execute_bounded_query_exact_byte_budget_and_next_row() -> None:
 async def test_execute_bounded_query_logs_and_reraises_original_error(
     failure_at: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    db = SnowflakeDB({})
-    session = MagicMock()
-    db.session = session
-    db.auth_time = time.time()
+    db, session = _mock_db()
     error = RuntimeError("query failed")
     if failure_at == "sql":
         session.sql.side_effect = error
@@ -180,60 +171,89 @@ async def test_execute_bounded_query_logs_and_reraises_original_error(
     )
 
 
-async def test_execute_query_reauth_on_expiry(
-    patched_sql: dict, snowpark_session: object, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Expired auth_time causes _init_database to be called."""
-    db = SnowflakeDB({})
-    db.session = snowpark_session
-    db.auth_time = 0.0  # force expiry
+@pytest.mark.parametrize("closed,expired", [(True, False), (False, True)])
+async def test_dead_session_is_closed_and_replaced(closed: bool, expired: bool) -> None:
+    db, old = _mock_db()
+    old.connection.is_closed.return_value = closed
+    old.connection.expired = expired
+    _, new = _mock_db()
+    new.sql.return_value.to_pandas.return_value = pd.DataFrame({"N": [42]})
 
-    patched_sql["SELECT 42"] = lambda s: s.create_dataframe([[42]], schema=["N"])
+    with patch("mcp_snowflake_server.db_client.Session") as session_cls:
+        session_cls.builder.configs.return_value.create.return_value = new
+        rows, _ = await db.execute_query("SELECT 42")
 
-    init_called: list[bool] = []
+    old.close.assert_called_once()
+    assert db.session is new
+    assert rows == [{"N": 42}]
 
-    async def fake_init(self: SnowflakeDB) -> None:
-        init_called.append(True)
-        self.session = snowpark_session
-        self.auth_time = time.time()
 
-    monkeypatch.setattr(SnowflakeDB, "_init_database", fake_init)
-    rows, _ = await db.execute_query("SELECT 42")
-    assert init_called
+async def test_live_session_is_reused() -> None:
+    db, session = _mock_db()
+    session.sql.return_value.to_pandas.return_value = pd.DataFrame({"N": [1]})
+
+    with patch("mcp_snowflake_server.db_client.Session") as session_cls:
+        await db.execute_query("SELECT 1")
+        await db.execute_query("SELECT 1")
+
+    session_cls.builder.configs.assert_not_called()
+    session.close.assert_not_called()
+    assert db.session is session
+
+
+async def test_expired_during_query_retries_once_on_new_session() -> None:
+    db, old = _mock_db()
+
+    def expire(_q: str) -> None:
+        old.connection.expired = True
+        raise RuntimeError("Authentication token has expired")
+
+    old.sql.side_effect = expire
+    _, new = _mock_db()
+    new.sql.return_value.to_pandas_batches.return_value = [pd.DataFrame({"N": [7]})]
+
+    with patch("mcp_snowflake_server.db_client.Session") as session_cls:
+        session_cls.builder.configs.return_value.create.return_value = new
+        result = await db.execute_bounded_query("SELECT 7")
+
+    assert result.rows == [{"N": 7}]
+    old.close.assert_called_once()
+    new.sql.assert_called_once_with("SELECT 7")
+
+
+async def test_expired_during_write_is_not_retried() -> None:
+    db, old = _mock_db()
+    error = RuntimeError("Authentication token has expired")
+
+    def expire(_q: str) -> None:
+        old.connection.expired = True
+        raise error
+
+    old.sql.side_effect = expire
+
+    with patch("mcp_snowflake_server.db_client.Session") as session_cls:
+        with pytest.raises(RuntimeError) as exc_info:
+            await db.execute_query("INSERT INTO t VALUES (1)")
+
+    assert exc_info.value is error
+    session_cls.builder.configs.assert_not_called()
+    old.sql.assert_called_once()
+
+
+def test_close_swallows_errors_and_clears_session() -> None:
+    db, session = _mock_db()
+    session.close.side_effect = RuntimeError("boom")
+    db.close()
+    assert db.session is None
+    db.close()  # no-op when already closed
 
 
 # ── _init_database ────────────────────────────────────────────────────────────
 
 
-async def test_init_database_sets_session(
-    snowpark_session: object, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """_init_database should set self.session and auth_time when builder.configs().create() is mocked."""
-    db = SnowflakeDB({"warehouse": "MY_WH"})
-
-    sql_calls: list[str] = []
-
-    def capture_sql(q: str) -> MagicMock:
-        sql_calls.append(q)
-        return MagicMock()
-
-    monkeypatch.setattr(snowpark_session, "sql", capture_sql)
-
-    mock_builder = MagicMock()
-    mock_builder.configs.return_value = mock_builder
-    mock_builder.create.return_value = snowpark_session
-
-    with patch("mcp_snowflake_server.db_client.Session") as mock_session_cls:
-        mock_session_cls.builder = mock_builder
-        await db._init_database()
-
-    assert db.session is not None
-    assert db.auth_time > 0
-    assert any("MY_WH" in c for c in sql_calls)
-
-
-async def test_init_database_without_warehouse() -> None:
-    db = SnowflakeDB({})
+@pytest.mark.parametrize("config", [{"warehouse": "MY_WH"}, {}])
+async def test_init_database_sets_session(config: dict[str, str]) -> None:
+    db = SnowflakeDB(config)
     mock_builder = MagicMock()
     mock_builder.configs.return_value = mock_builder
     mock_session = mock_builder.create.return_value
@@ -242,22 +262,19 @@ async def test_init_database_without_warehouse() -> None:
         mock_session_cls.builder = mock_builder
         await db._init_database()
 
-    mock_builder.configs.assert_called_once_with({})
+    mock_builder.configs.assert_called_once_with(config)
     mock_session.sql.assert_not_called()
     assert db.session is mock_session
-    assert db.auth_time > 0
 
 
-async def test_init_database_non_string_warehouse_raises() -> None:
-    db = SnowflakeDB({"warehouse": 123})
-    with pytest.raises(ValueError, match="Failed to connect"):
-        with patch("mcp_snowflake_server.db_client.Session") as mock_session_cls:
-            mock_builder = MagicMock()
-            mock_builder.configs.return_value = mock_builder
-            mock_session = MagicMock()
-            mock_builder.create.return_value = mock_session
-            mock_session_cls.builder = mock_builder
+async def test_init_database_failure_keeps_old_session() -> None:
+    db, old = _mock_db()
+    with patch("mcp_snowflake_server.db_client.Session") as mock_session_cls:
+        mock_session_cls.builder.configs.return_value.create.side_effect = RuntimeError("no")
+        with pytest.raises(ValueError, match="Failed to connect"):
             await db._init_database()
+    old.close.assert_not_called()
+    assert db.session is old
 
 
 # ── get_memo / add_insight ────────────────────────────────────────────────────
@@ -279,7 +296,7 @@ async def test_start_init_connection_sets_task(monkeypatch: pytest.MonkeyPatch) 
     db = SnowflakeDB({})
 
     async def fake_init(self: SnowflakeDB) -> None:
-        self.auth_time = time.time()
+        pass
 
     monkeypatch.setattr(SnowflakeDB, "_init_database", fake_init)
     task = db.start_init_connection()

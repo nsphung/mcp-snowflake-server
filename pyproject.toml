@@ -10,11 +10,9 @@ authors = [{ name = "nsphung", email = "nsphung@users.noreply.github.com" }]
 dependencies = [
   "mcp==2.3.0",
   "jsonschema>=4.25.1", # tool input validation; mcp v2 low-level Server dropped it
-  "snowflake-connector-python[pandas]==4.8.1",
-  "pandas>=2.3.3,<3.0.0", # python_version >= '3.13' / restriction from snowflake-connector-python[pandas]
   "python-dotenv==1.2.4",
   "sqlparse==0.6.1",
-  "snowflake-snowpark-python==1.50.0",
+  "snowflake-snowpark-python[pandas]==1.59.0",
 ]
 
 keywords = ["mcp", "snowflake", "llm", "ai", "model-context-protocol", "sql"]
@@ -70,7 +68,7 @@ dev = [
   "pytest>=8.3",
   "pytest-asyncio>=0.26",
   "pytest-cov>=6.0",
-  "snowflake-snowpark-python[localtest]==1.50.0",
+  "snowflake-snowpark-python[localtest]==1.59.0",
   "prek==0.5.12",
 ]
 

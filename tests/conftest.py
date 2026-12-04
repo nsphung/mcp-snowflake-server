@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import time
 from collections.abc import Callable, Generator
 from decimal import Decimal
 from functools import partial
@@ -32,7 +31,6 @@ def fake_db(snowpark_session: Session) -> SnowflakeDB:
     """SnowflakeDB with a real local-testing Session injected."""
     db = SnowflakeDB({})
     db.session = snowpark_session
-    db.auth_time = time.time()
     return db
 
 

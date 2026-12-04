@@ -782,9 +782,12 @@ async def main(
     )
 
     # Start server
-    async with mcp.server.stdio.stdio_server() as (read_stream, write_stream):
-        logger.info("Server running with stdio transport")
-        await server.run(read_stream, write_stream, server.create_initialization_options())
+    try:
+        async with mcp.server.stdio.stdio_server() as (read_stream, write_stream):
+            logger.info("Server running with stdio transport")
+            await server.run(read_stream, write_stream, server.create_initialization_options())
+    finally:
+        db.close()
 
 
 # ruff: enable[PLR0917]

@@ -17,3 +17,5 @@ __pycache__/
 htmlcov/
 diff_with_main.diff
 node_modules/
+
+.github/copilot-instructions.md

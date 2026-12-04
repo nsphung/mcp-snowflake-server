@@ -814,11 +814,16 @@ async def test_build_server_handlers_via_in_memory_client() -> None:
 
 async def test_server_main_runs_with_fake_stdio(monkeypatch: pytest.MonkeyPatch) -> None:
     class _FakeDB:
+        closed = False
+
         def __init__(self, connection_config: dict[str, str]) -> None:
             self.connection_config = connection_config
 
         def start_init_connection(self) -> None:
             return None
+
+        def close(self) -> None:
+            _FakeDB.closed = True
 
     @asynccontextmanager
     async def _fake_stdio_server() -> AsyncIterator[tuple[str, str]]:
@@ -839,6 +844,7 @@ async def test_server_main_runs_with_fake_stdio(monkeypatch: pytest.MonkeyPatch)
         exclude_patterns={"tables": ["tmp"]},
         exclude_json_results=True,
     )
+    assert _FakeDB.closed
 
 
 @pytest.mark.parametrize(
