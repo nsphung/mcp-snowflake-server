@@ -156,7 +156,7 @@ def parse_args() -> tuple[dict[str, Any], dict[str, Any]]:
         # Make sure it's a keyword argument (starts with --)
         if key.startswith("--"):
             key = key[2:]  # Remove the '--'
-            connection_args[key] = value
+            connection_args[key] = _coerce_bool(key, value)
 
     # Now we can add the known args to kwargs
     server_args = {
@@ -183,21 +183,25 @@ def parse_args() -> tuple[dict[str, Any], dict[str, Any]]:
     return server_args, connection_args
 
 
+def _coerce_bool(key: str, value: str) -> Any:
+    # The connector only warns on str and checks truthiness, so "false" would mean True.
+    _, types = snowflake.connector.connection.DEFAULT_CONFIGURATION.get(key, (None, ()))
+    normalized = value.strip().lower()
+    if bool in (types if isinstance(types, tuple) else (types,)) and normalized in {
+        "true",
+        "false",
+    }:
+        return normalized == "true"
+    return value
+
+
 def _connection_args_from_env() -> dict[str, Any]:
     """Build a connection-args dict from SNOWFLAKE_* environment variables."""
-    default_connection_args = snowflake.connector.connection.DEFAULT_CONFIGURATION
-    args: dict[str, Any] = {}
-    for k, (_, types) in default_connection_args.items():
-        value = os.getenv("SNOWFLAKE_" + k.upper())
-        if value is None:
-            continue
-        # The connector only warns on str and checks truthiness, so "false" would mean True.
-        is_bool = bool in (types if isinstance(types, tuple) else (types,))
-        normalized = value.strip().lower()
-        if is_bool and normalized in {"true", "false"}:
-            args[k] = normalized == "true"
-        else:
-            args[k] = value
+    args: dict[str, Any] = {
+        k: _coerce_bool(k, value)
+        for k in snowflake.connector.connection.DEFAULT_CONFIGURATION
+        if (value := os.getenv("SNOWFLAKE_" + k.upper())) is not None
+    }
 
     # Keys not in DEFAULT_CONFIGURATION that require explicit handling
     _optional_extras = {

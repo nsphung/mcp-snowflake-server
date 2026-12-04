@@ -95,6 +95,14 @@ def test_parse_args_extra_connection_kwargs(monkeypatch: pytest.MonkeyPatch) -> 
     assert connection_args["user"] == "bob"
 
 
+def test_parse_args_coerces_bool_connection_kwargs(monkeypatch: pytest.MonkeyPatch) -> None:
+    argv = ["prog", "--client_session_keep_alive", "False", "--database", "true"]
+    monkeypatch.setattr(sys, "argv", argv)
+    _, connection_args = parse_args()
+    assert connection_args["client_session_keep_alive"] is False
+    assert connection_args["database"] == "true"
+
+
 def test_parse_args_private_key_options(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         sys,

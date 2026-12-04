@@ -10,6 +10,7 @@ from decimal import Decimal
 from typing import Any, cast
 
 import pandas as pd
+from snowflake.connector import network as sf_net
 from snowflake.snowpark import Session
 
 from .serialization import to_json
@@ -53,8 +54,15 @@ class QueryResult:
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*$")
 
-# Session lost or master token not found / expired / invalid: a new login is needed.
-_SESSION_LOST_CODES = {390112, 390113, 390114, 390115}
+_SESSION_LOST_CODES = {
+    int(code)
+    for code in (
+        sf_net.SESSION_EXPIRED_GS_CODE,
+        sf_net.MASTER_TOKEN_NOTFOUND_GS_CODE,
+        sf_net.MASTER_TOKEN_EXPIRED_GS_CODE,
+        sf_net.MASTER_TOKEN_INVALD_GS_CODE,
+    )
+}
 
 
 def _validate_identifier(name: str, label: str) -> str:
