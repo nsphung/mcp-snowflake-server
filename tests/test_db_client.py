@@ -580,6 +580,52 @@ async def test_execute_query_waits_for_pending_init_task(
     assert rows == [{"N": 9}]
 
 
+async def test_cancelling_query_does_not_cancel_shared_initialization() -> None:
+    db, session = _mock_db()
+    session.sql.return_value.to_pandas.return_value = pd.DataFrame({"N": [1]})
+    release = asyncio.Event()
+
+    async def initialize() -> None:
+        await release.wait()
+
+    with patch.object(db, "_init_database", initialize):
+        init_task = db.start_init_connection()
+        first = asyncio.create_task(db.execute_query("SELECT 1"))
+        second = asyncio.create_task(db.execute_query("SELECT 1"))
+        try:
+            await asyncio.sleep(0)
+            assert not first.done() and not second.done()
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            assert not init_task.done()
+            release.set()
+            rows, _ = await asyncio.wait_for(second, timeout=5)
+            assert rows == [{"N": 1}]
+            assert not init_task.cancelled()
+        finally:
+            release.set()
+            await asyncio.gather(init_task, first, second, return_exceptions=True)
+
+
+async def test_explicit_init_cancellation_cancels_waiting_query() -> None:
+    db, _ = _mock_db()
+    release = asyncio.Event()
+
+    async def initialize() -> None:
+        await release.wait()
+
+    with patch.object(db, "_init_database", initialize):
+        init_task = db.start_init_connection()
+        query = asyncio.create_task(db.execute_query("SELECT 1"))
+        await asyncio.sleep(0)
+        assert not query.done()
+        init_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(query, timeout=5)
+        assert init_task.cancelled()
+
+
 def test_get_memo_multiple_insights_has_summary() -> None:
     db = SnowflakeDB({})
     db.add_insight("A")

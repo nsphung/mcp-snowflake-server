@@ -135,7 +135,7 @@ class SnowflakeDB:
     async def _ensure_session(self) -> None:
         # If init_task exists and isn't done, wait for it to complete
         if self.init_task and not self.init_task.done():
-            await self.init_task
+            await asyncio.shield(self.init_task)
         # The connector renews session tokens itself; rebuild only a dead session.
         else:
             # Lock so concurrent callers reconnect once and never close each other's new session.
