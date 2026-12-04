@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.15.1](https://github.com/nsphung/mcp-snowflake-server/compare/v0.15.0...v0.15.1) (2026-12-04)
+
+
+### 🐛 Bug Fixes
+
+* **db:** handle expired Snowflake sessions safely (fix [#139](https://github.com/nsphung/mcp-snowflake-server/issues/139)) ([#178](https://github.com/nsphung/mcp-snowflake-server/issues/178)) ([a4d7dda](https://github.com/nsphung/mcp-snowflake-server/commit/a4d7ddabf52cce284f7be48b56ddae69158236bf))
+
 ## [0.15.0](https://github.com/nsphung/mcp-snowflake-server/compare/v0.14.8...v0.15.0) (2026-12-03)
 
 
