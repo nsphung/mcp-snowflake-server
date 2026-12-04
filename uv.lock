@@ -461,7 +461,7 @@ dependencies = [
     { name = "mcp" },
     { name = "python-dotenv" },
     { name = "snowflake-snowpark-python", extra = ["pandas"] },
-    { name = "sqlparse" },
+    { name = "sqlglot" },
 ]
 
 [package.dev-dependencies]
@@ -483,7 +483,7 @@ requires-dist = [
     { name = "mcp", specifier = "==2.3.0" },
     { name = "python-dotenv", specifier = "==1.2.4" },
     { name = "snowflake-snowpark-python", extras = ["pandas"], specifier = "==1.59.0" },
-    { name = "sqlparse", specifier = "==0.6.1" },
+    { name = "sqlglot", specifier = "==30.38.0" },
 ]
 
 [package.metadata.requires-dev]
@@ -1082,12 +1082,12 @@ wheels = [
 ]
 
 [[package]]
-name = "sqlparse"
-version = "0.6.1"
+name = "sqlglot"
+version = "30.38.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/7e/e0/361c764ea58cc1a75f7b4b424a74b08449db8bfa5e9199c7275999fdd1b9/sqlparse-0.6.1.tar.gz", hash = "sha256:ca722573f848ff2d30e40ea30f53a104b7dea7635ea9285891263eb2c58fb6e7", size = 182236, upload-time = "2026-11-01T18:06:45.951Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/99/3b/ea921fa41c82a717beef9f16be9f0760338965f22ddb4ec755805b8806ce/sqlglot-30.38.0.tar.gz", hash = "sha256:ceb92eb0718d698417327b3b00c5490f20ba5e3f2915a1835f55d1d4d35fcf30", size = 6344915, upload-time = "2026-12-04T14:48:49.115Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/df/ff/2fee788e82e75be8f210c65c5d103bf44c880e3769c884652a4cd911b8ba/sqlparse-0.6.1-py3-none-any.whl", hash = "sha256:3be5a72d04c873d690d7c6dedd33d6fae2ef82759881ceec02fc2efd0cba564f", size = 51200, upload-time = "2026-11-01T18:06:47.434Z" },
+    { url = "https://files.pythonhosted.org/packages/12/48/86d2ae4d5a581ab9f01c2b9bcfe5e53dcd40392c2bb165e51d0401119d29/sqlglot-30.38.0-py3-none-any.whl", hash = "sha256:14821a4d618c2882fee96dd10cf96ec04b6a6acc34eba01ed83292a06b47feb1", size = 871983, upload-time = "2026-12-04T14:48:47.063Z" },
 ]
 
 [[package]]

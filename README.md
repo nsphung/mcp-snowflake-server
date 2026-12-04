@@ -181,7 +181,7 @@ sequence `NEXTVAL` references. This policy also applies when `--allow_write` is 
 Some legitimate queries and UDFs therefore require a different access path.
 
 **Security:** The SQL filter is defense in depth, not a security boundary or a
-guarantee that a SELECT has no side effects. `sqlparse` does not validate
+guarantee that a SELECT has no side effects. `sqlglot` does not fully validate
 Snowflake SQL, and functions or views may execute behavior not visible in the
 query. Use a dedicated Snowflake identity with only the required read privileges;
 review all granted and secondary roles, function and view permissions, and stage
