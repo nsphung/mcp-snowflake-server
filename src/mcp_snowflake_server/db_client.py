@@ -107,8 +107,13 @@ class SnowflakeDB:
             raise
         except Exception as e:
             raise ValueError(f"Failed to connect to Snowflake database: {e}")
-        self.close()
+        old_session = self.session
         self.session = session
+        if old_session is not None:
+            try:
+                await asyncio.to_thread(old_session.close)
+            except Exception as e:
+                logger.warning(f"Failed to close Snowflake session: {e}")
 
     def close(self) -> None:
         """Close the current session, if any."""

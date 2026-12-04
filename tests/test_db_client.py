@@ -400,6 +400,49 @@ async def test_init_database_failure_keeps_old_session() -> None:
     assert db.session is old
 
 
+async def test_init_database_closes_old_session_off_event_loop() -> None:
+    db, old = _mock_db()
+    new = MagicMock()
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+    close_thread: list[int] = []
+
+    def close() -> None:
+        close_thread.append(threading.get_ident())
+        loop.call_soon_threadsafe(started.set)
+        release.wait(timeout=2)
+
+    old.close.side_effect = close
+    with patch("mcp_snowflake_server.db_client.Session") as session_cls:
+        session_cls.builder.configs.return_value.create.return_value = new
+        task = asyncio.create_task(db._init_database())
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            assert close_thread[0] != threading.get_ident()
+            assert db.session is new
+            assert not task.done()
+        finally:
+            release.set()
+            await task
+
+    old.close.assert_called_once()
+
+
+async def test_init_database_keeps_new_session_when_old_close_fails(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    db, old = _mock_db()
+    old.close.side_effect = RuntimeError("close failed")
+    new = MagicMock()
+    with patch("mcp_snowflake_server.db_client.Session") as session_cls:
+        session_cls.builder.configs.return_value.create.return_value = new
+        await db._init_database()
+
+    assert db.session is new
+    assert "Failed to close Snowflake session: close failed" in caplog.text
+
+
 @pytest.mark.parametrize("outcome", ["success", "connect_error", "close_error"])
 @pytest.mark.parametrize("reconnect", [False, True])
 async def test_cancelled_connection_cleans_up_late_result(
