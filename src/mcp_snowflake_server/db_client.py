@@ -1,14 +1,16 @@
 import asyncio
 import logging
 import re
-import time
 import uuid
+from collections.abc import Callable
+from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import date, datetime, time as time_
 from decimal import Decimal
 from typing import Any, cast
 
 import pandas as pd
+from snowflake.connector import network as sf_net
 from snowflake.snowpark import Session
 
 from .serialization import to_json
@@ -52,6 +54,16 @@ class QueryResult:
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*$")
 
+_SESSION_LOST_CODES = {
+    int(code)
+    for code in (
+        sf_net.SESSION_EXPIRED_GS_CODE,
+        sf_net.MASTER_TOKEN_NOTFOUND_GS_CODE,
+        sf_net.MASTER_TOKEN_EXPIRED_GS_CODE,
+        sf_net.MASTER_TOKEN_INVALD_GS_CODE,
+    )
+}
+
 
 def _validate_identifier(name: str, label: str) -> str:
     """Validate and uppercase a Snowflake SQL identifier to prevent injection."""
@@ -70,32 +82,56 @@ logger = logging.getLogger("mcp_snowflake_server")
 
 
 class SnowflakeDB:
-    AUTH_EXPIRATION_TIME = 1800
-
     def __init__(self, connection_config: ConnectionConfig) -> None:
-        self.connection_config = connection_config
+        # Heartbeat keeps the login valid while idle, so writes don't fail after a long pause.
+        self.connection_config = {"client_session_keep_alive": True, **connection_config}
         self.session: Session | None = None
         self.insights: list[str] = []
-        self.auth_time: float = 0.0
         self.init_task: asyncio.Task[None] | None = None  # To store the task reference
+        self._connect_lock = asyncio.Lock()
 
     async def _init_database(self) -> None:
         """Initialize connection to the Snowflake database"""
+        attempt: Future[Session] = Future()
+
+        def connect() -> None:
+            try:
+                attempt.set_result(Session.builder.configs(self.connection_config).create())
+            except Exception as e:
+                attempt.set_exception(e)
+
+        def close_cancelled_connection(attempt: Future[Session]) -> None:
+            try:
+                attempt.result().close()
+            except Exception as e:
+                logger.warning(f"Failed to clean up cancelled Snowflake connection: {e}")
+
         try:
-            # Create session without setting specific database and schema
-            session = Session.builder.configs(self.connection_config).create()
-
-            # Set initial warehouse if provided, but don't set database or schema
-            if "warehouse" in self.connection_config:
-                warehouse = self.connection_config["warehouse"]
-                if not isinstance(warehouse, str):
-                    raise ValueError("'warehouse' connection config must be a string")
-                session.sql(f"USE WAREHOUSE {_validate_identifier(warehouse, 'warehouse')}")
-
-            self.session = session
-            self.auth_time = time.time()
+            await asyncio.to_thread(connect)
+            session = attempt.result()
+        except asyncio.CancelledError:
+            # Keep cleanup in the worker even if the event loop shuts down.
+            attempt.add_done_callback(close_cancelled_connection)
+            raise
         except Exception as e:
             raise ValueError(f"Failed to connect to Snowflake database: {e}")
+        old_session = self.session
+        self.session = session
+        if old_session is not None:
+            try:
+                await asyncio.to_thread(old_session.close)
+            except Exception as e:
+                logger.warning(f"Failed to close Snowflake session: {e}")
+
+    def close(self) -> None:
+        """Close the current session, if any."""
+        if self.session is None:
+            return
+        try:
+            self.session.close()
+        except Exception as e:
+            logger.warning(f"Failed to close Snowflake session: {e}")
+        self.session = None
 
     def start_init_connection(self) -> asyncio.Task[None]:
         """Start database initialization in the background"""
@@ -107,10 +143,41 @@ class SnowflakeDB:
     async def _ensure_session(self) -> None:
         # If init_task exists and isn't done, wait for it to complete
         if self.init_task and not self.init_task.done():
-            await self.init_task
-        # If session doesn't exist or has expired, initialize it and wait
-        elif not self.session or time.time() - self.auth_time > self.AUTH_EXPIRATION_TIME:
-            await self._init_database()
+            await asyncio.shield(self.init_task)
+        # The connector renews session tokens itself; rebuild only a dead session.
+        else:
+            # Lock so concurrent callers reconnect once and never close each other's new session.
+            async with self._connect_lock:
+                if self.session is None or self._session_is_dead():
+                    await self._init_database()
+
+    def _session_is_dead(self) -> bool:
+        assert self.session is not None
+        conn = self.session.connection
+        return bool(conn.is_closed() or conn.expired)
+
+    async def _run[T](self, query: str, run: Callable[[Session], T], retry: bool) -> T:
+        await self._ensure_session()
+        logger.debug(f"Executing query: {query}")
+        session = self.session
+        assert session is not None
+        try:
+            return await asyncio.to_thread(run, session)
+        except Exception as e:
+            # Session-loss errors can leave an open connection with `expired` unset.
+            code = getattr(e, "sql_error_code", None) or getattr(e, "errno", None)
+            if code in _SESSION_LOST_CODES:
+                session.connection.expired = True
+            # The query may already run server-side when expiry hits during polling; never retry writes.
+            if retry and session.connection.expired:
+                logger.warning("Snowflake session expired; reconnecting and retrying once")
+                try:
+                    return await self._run(query, run, retry=False)
+                except Exception as retry_error:
+                    logger.error(f'Database error retrying "{query}": {retry_error}')
+                    raise
+            logger.error(f'Database error executing "{query}": {e}')
+            raise
 
     async def execute_bounded_query(
         self,
@@ -120,12 +187,9 @@ class SnowflakeDB:
         max_bytes: int | None = None,
     ) -> QueryResult:
         """Stream a SELECT, stopping at max_rows rows or max_bytes of serialized JSON."""
-        await self._ensure_session()
 
-        logger.debug(f"Executing bounded query: {query}")
-        try:
-            assert self.session is not None
-            df = self.session.sql(query)
+        def run(session: Session) -> QueryResult:
+            df = session.sql(query)
 
             rows: list[dict[str, SnowflakeValue]] = []
             size = 0
@@ -153,26 +217,17 @@ class SnowflakeDB:
                 logger.warning(notice)
             return QueryResult(rows=rows, data_id=str(uuid.uuid4()), notice=notice)
 
-        except Exception as e:
-            logger.error(f'Database error executing "{query}": {e}')
-            raise
+        return await self._run(query, run, retry=True)
 
     async def execute_query(self, query: str) -> tuple[list[dict[str, SnowflakeValue]], str]:
         """Execute a SQL query and return results as a list of dictionaries"""
-        await self._ensure_session()
 
-        logger.debug(f"Executing query: {query}")
-        try:
-            assert self.session is not None
-            result = self.session.sql(query).to_pandas()
-            result_rows = cast(list[dict[str, SnowflakeValue]], result.to_dict(orient="records"))
-            data_id = str(uuid.uuid4())
+        def run(session: Session) -> tuple[list[dict[str, SnowflakeValue]], str]:
+            result = session.sql(query).to_pandas()
+            rows = cast(list[dict[str, SnowflakeValue]], result.to_dict(orient="records"))
+            return rows, str(uuid.uuid4())
 
-            return result_rows, data_id
-
-        except Exception as e:
-            logger.error(f'Database error executing "{query}": {e}')
-            raise
+        return await self._run(query, run, retry=False)
 
     def add_insight(self, insight: str) -> None:
         """Add a new insight to the collection"""
