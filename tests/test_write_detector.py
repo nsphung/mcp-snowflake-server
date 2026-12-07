@@ -87,6 +87,21 @@ _SCALAR_CALL_ARGS = {
     **dict.fromkeys(("OBJECT_DELETE", "OBJECT_PICK"), "OBJECT_CONSTRUCT('a', 1, 'b', 2), 'a'"),
     "OBJECT_INSERT": "OBJECT_CONSTRUCT('a', 1), 'b', 2",
     "STRIP_NULL_VALUE": "PARSE_JSON('null')",
+    # Documented Snowflake aliases of reviewed functions.
+    "CHR": "65",
+    "LEN": "'abc'",
+    "TRUNCATE": "1.55, 1",
+    **dict.fromkeys(("TO_NUMERIC", "TRY_TO_NUMERIC"), "'1.5', 10, 2"),
+    **dict.fromkeys(("TRY_TO_TIMESTAMP_LTZ", "TRY_TO_TIMESTAMP_TZ"), "'2024-01-31 12:00:00'"),
+    **dict.fromkeys(("YEAROFWEEK", "YEAROFWEEKISO", "DAYOFWEEKISO", "WEEKISO"), "CURRENT_DATE()"),
+    "DATEFROMPARTS": "2024, 1, 31",
+    **dict.fromkeys(
+        ("TIMESTAMPFROMPARTS", "TIMESTAMP_LTZ_FROM_PARTS")
+        + ("TIMESTAMP_NTZ_FROM_PARTS", "TIMESTAMP_TZ_FROM_PARTS"),
+        "2024, 1, 31, 12, 0, 0",
+    ),
+    **dict.fromkeys(("BIT_AND", "BIT_OR", "BIT_XOR"), "1, 3"),
+    **dict.fromkeys(("LOCALTIME", "SYSTIMESTAMP"), ""),
 }
 
 _AGGREGATE_CALL_ARGS = {
@@ -101,6 +116,9 @@ _AGGREGATE_CALL_ARGS = {
     "APPROX_PERCENTILE": "v, 0.5",
     "MINHASH": "5, v",
     "ARRAY_UNION_AGG": "ARRAY_CONSTRUCT(v)",
+    "ARRAYAGG": "v",
+    "OBJECTAGG": "k, v",
+    "GROUPING_ID": "k",
 }
 
 # Calls that Snowflake only accepts in a table, window or ordered-set context.
@@ -534,6 +552,17 @@ def test_read_policy_accepts_reviewed_function_calls(
         "SELECT TRY_TO_TIMESTAMP_NTZ('2024-01-01', 'YYYY-MM-DD')",
         "SELECT OBJECT_CONSTRUCT(*) FROM VALUES (1, 'x')",
         "SELECT TRUNC('2024-05-10'::DATE, 'MONTH')",
+        "SELECT 1 AS result WHERE TRUE AND ('AB' <> 'PQ' OR '02' = '02')",
+        "SELECT 1 WHERE 1 BETWEEN (1) AND (2)",
+        "SELECT IFF(TRUE AND (1 = 1), 1, 2)",
+        "SELECT 1 WHERE 'a' NOT LIKE ('a') OR 'a' ILIKE ('a') OR 'a' RLIKE ('a')",
+        "SELECT CASE (1) WHEN 1 THEN 2 END",
+        "SELECT '2024-01-01'::TIMESTAMP(9), '2024-01-01'::DATETIME(9)",
+        "SELECT CAST('12:00' AS TIME(3)), TRY_CAST('2024-01-01' AS TIMESTAMP(3))",
+        "SELECT 'a'::STRING(10), {'a': 1}::MAP(VARCHAR, INT)",
+        "SELECT 'a' COLLATE 'en-ci', COLLATE('a', 'en-ci')",
+        "SELECT GROUPING(a) FROM t GROUP BY ROLLUP (a)",
+        "SELECT TIME('13:30:00')",
     ],
 )
 def test_read_policy_accepts_expanded_read_queries(detector: SQLWriteDetector, query: str) -> None:
@@ -605,6 +634,14 @@ def test_read_policy_accepts_expanded_read_queries(detector: SQLWriteDetector, q
         # RESULT_SCAN is user-scoped and skips the active role's privileges.
         "SELECT * FROM TABLE(RESULT_SCAN('01b71944-0001-b181-0000-0129032279f6'))",
         "SELECT * FROM TABLE(RESULT_SCAN(LAST_QUERY_ID()))",
+        "SELECT TIMESTAMP(y) FROM t",
+        "SELECT MAP(y) FROM t",
+        "SELECT ARRAY(y) FROM t",
+        'SELECT "AND"(1)',
+        "SELECT s.COLLATE('a', 'b')",
+        "SELECT s.LEN('a')",
+        'SELECT "LEN"(1)',
+        "SELECT 1; TRUNCATE t",
     ],
 )
 def test_read_policy_rejects_unsupported_queries(detector: SQLWriteDetector, query: str) -> None:

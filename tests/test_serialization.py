@@ -1,5 +1,4 @@
 import json
-import math
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 
@@ -20,6 +19,7 @@ from mcp_snowflake_server.serialization import (
         (pd.NaT, None),
         (pd.Timestamp("2024-03-15 10:00:00"), "2024-03-15T10:00:00"),
         (date(2024, 3, 15), "2024-03-15"),
+        (time(13, 30, 0, 123000), "13:30:00.123000"),
         (Decimal("3.14"), 3.14),
         (float("nan"), None),
         ("hello", "hello"),
@@ -47,15 +47,24 @@ def test_to_json_roundtrip() -> None:
         "dt": date(2024, 1, 1),
         "nat": pd.NaT,
         "nan_val": float("nan"),
+        "t": time(13, 30),
+        "rows": [{"k": float("nan")}],
     }
     result = to_json(data)
+    assert "NaN" not in result
     parsed = json.loads(result)
     assert parsed["name"] == "test"
     assert abs(parsed["value"] - 1.23) < 1e-9  # noqa: PLR2004
     assert parsed["ts"] == "2024-01-01T00:00:00"
     assert parsed["dt"] == "2024-01-01"
     assert parsed["nat"] is None
-    assert math.isnan(parsed["nan_val"])
+    assert parsed["nan_val"] is None
+    assert parsed["t"] == "13:30:00"
+    assert parsed["rows"] == [{"k": None}]
+
+
+def test_to_yaml_time_is_string() -> None:
+    assert yaml.safe_load(to_yaml({"t": time(13, 30)})) == {"t": "13:30:00"}
 
 
 def test_to_yaml_returns_str() -> None:
@@ -109,10 +118,16 @@ def test_to_yaml_empty_dict() -> None:
     assert isinstance(result, str)
 
 
-def test_serialize_value_binary_passthrough() -> None:
-    assert _serialize_value(b"abc") == b"abc"
-    assert _serialize_value(bytearray(b"abc")) == bytearray(b"abc")
+@pytest.mark.parametrize("value", [b"\x00\xffab", bytearray(b"\x00\xffab")])
+def test_binary_is_upper_hex(value: bytes) -> None:
+    assert _serialize_value(value) == "00FF6162"
+    assert yaml.safe_load(to_yaml({"b": value})) == {"b": "00FF6162"}
+    assert json.loads(to_json({"b": value})) == {"b": "00FF6162"}
 
 
-def test_serialize_value_time_passthrough() -> None:
-    assert _serialize_value(time(12, 34, 56)) == time(12, 34, 56)
+def test_to_json_infinity_is_snowflake_string() -> None:
+    data = {"rows": [{"i": float("inf"), "n": float("-inf"), "d": Decimal("Infinity")}]}
+    result = to_json(data)
+    assert "Infinity" not in result
+    assert json.loads(result) == {"rows": [{"i": "inf", "n": "-inf", "d": "inf"}]}
+    assert yaml.safe_load(to_yaml({"i": float("inf")})) == {"i": float("inf")}
