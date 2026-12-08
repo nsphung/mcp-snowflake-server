@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.16.1](https://github.com/nsphung/mcp-snowflake-server/compare/v0.16.0...v0.16.1) (2026-12-08)
+
+
+### 🐛 Bug Fixes
+
+* serialize Snowflake values and recognize safe SQL functions ([#183](https://github.com/nsphung/mcp-snowflake-server/issues/183)) ([a763c7c](https://github.com/nsphung/mcp-snowflake-server/commit/a763c7cedcc84ebf68d97da7f7b59aef78126f18))
+
+
+### 🧹 Miscellaneous
+
+* **deps:** bump filelock from 4.2.4 to 4.3.0 ([#181](https://github.com/nsphung/mcp-snowflake-server/issues/181)) ([238ed34](https://github.com/nsphung/mcp-snowflake-server/commit/238ed34c288af58a245ae238001e8dc855c66c3b))
+
 ## [0.16.0](https://github.com/nsphung/mcp-snowflake-server/compare/v0.15.1...v0.16.0) (2026-12-04)
 
 
