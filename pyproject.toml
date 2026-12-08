@@ -36,7 +36,7 @@ Issues = "https://github.com/nsphung/mcp-snowflake-server/issues"
 Changelog = "https://github.com/nsphung/mcp-snowflake-server/blob/main/CHANGELOG.md"
 
 [build-system]
-requires = ["hatchling", "wheel>=0.46.2"]
+requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 # Security overrides: force minimum safe versions of transitive dependencies
