@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.16.2](https://github.com/nsphung/mcp-snowflake-server/compare/v0.16.1...v0.16.2) (2026-12-11)
+
+
+### 🧹 Miscellaneous
+
+* **deps-dev:** bump prek from 0.5.12 to 0.6.0 in the minor-updates group across 1 directory ([#184](https://github.com/nsphung/mcp-snowflake-server/issues/184)) ([e72b34a](https://github.com/nsphung/mcp-snowflake-server/commit/e72b34af9e73838a45306f6b31205f055bf94022))
+* **deps-dev:** bump prek from 0.6.0 to 0.6.1 in the patch-updates group ([#188](https://github.com/nsphung/mcp-snowflake-server/issues/188)) ([3d41e37](https://github.com/nsphung/mcp-snowflake-server/commit/3d41e37176bdd69496217d90d0cbab45f3a0a2bb))
+* **deps-dev:** bump types-pyyaml from 6.0.12.20261122 to 6.0.12.20261206 ([#189](https://github.com/nsphung/mcp-snowflake-server/issues/189)) ([bb3820d](https://github.com/nsphung/mcp-snowflake-server/commit/bb3820d67c986d2cfa8f46ede9212bd855969845))
+* **deps:** bump docker/github-builder/.github/workflows/build.yml from 1.20.0 to 1.21.0 in the actions-minor group across 1 directory ([#186](https://github.com/nsphung/mcp-snowflake-server/issues/186)) ([7bb842e](https://github.com/nsphung/mcp-snowflake-server/commit/7bb842e0776955bd0399656f97078c95f8cd6d26))
+* **deps:** bump the actions-patch group with 2 updates ([#185](https://github.com/nsphung/mcp-snowflake-server/issues/185)) ([9e3a7a0](https://github.com/nsphung/mcp-snowflake-server/commit/9e3a7a0ffd1a68e4b4ed5a80b66f8d20f51d72d4))
+
 ## [0.16.1](https://github.com/nsphung/mcp-snowflake-server/compare/v0.16.0...v0.16.1) (2026-12-08)
 
 
