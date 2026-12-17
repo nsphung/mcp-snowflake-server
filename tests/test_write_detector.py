@@ -102,6 +102,7 @@ _SCALAR_CALL_ARGS = {
     ),
     **dict.fromkeys(("BIT_AND", "BIT_OR", "BIT_XOR"), "1, 3"),
     **dict.fromkeys(("LOCALTIME", "SYSTIMESTAMP"), ""),
+    "MONTHS_BETWEEN": "TO_DATE('2026-12-01'), TO_DATE('2026-06-01')",
 }
 
 _AGGREGATE_CALL_ARGS = {
@@ -112,7 +113,10 @@ _AGGREGATE_CALL_ARGS = {
         "v",
     ),
     **dict.fromkeys(("BOOLAND_AGG", "BOOLOR_AGG"), "v > 1"),
-    **dict.fromkeys(("CORR", "COVAR_POP", "COVAR_SAMP", "REGR_SLOPE", "REGR_INTERCEPT"), "v, ts"),
+    **dict.fromkeys(
+        ("CORR", "COVAR_POP", "COVAR_SAMP", "REGR_SLOPE", "REGR_INTERCEPT", "MIN_BY", "MAX_BY"),
+        "v, ts",
+    ),
     "APPROX_PERCENTILE": "v, 0.5",
     "MINHASH": "5, v",
     "ARRAY_UNION_AGG": "ARRAY_CONSTRUCT(v)",
@@ -563,6 +567,7 @@ def test_read_policy_accepts_reviewed_function_calls(
         "SELECT 'a' COLLATE 'en-ci', COLLATE('a', 'en-ci')",
         "SELECT GROUPING(a) FROM t GROUP BY ROLLUP (a)",
         "SELECT TIME('13:30:00')",
+        "SELECT MIN_BY(v, ts, 3), MAX_BY(v, ts, 3) FROM t",
     ],
 )
 def test_read_policy_accepts_expanded_read_queries(detector: SQLWriteDetector, query: str) -> None:
@@ -641,6 +646,10 @@ def test_read_policy_accepts_expanded_read_queries(detector: SQLWriteDetector, q
         "SELECT s.COLLATE('a', 'b')",
         "SELECT s.LEN('a')",
         'SELECT "LEN"(1)',
+        "SELECT INSTR('abc', 'b')",
+        "SELECT ARG_MIN(v, ts) FROM t",
+        "SELECT ARG_MAX(v, ts) FROM t",
+        "SELECT GET_DDL('TABLE', 't')",
         "SELECT 1; TRUNCATE t",
     ],
 )
