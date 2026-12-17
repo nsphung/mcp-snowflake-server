@@ -66,6 +66,8 @@ _SESSION_LOST_CODES = {
     )
 }
 
+_CLOSE_TIMEOUT_S = 10
+
 
 def _validate_identifier(name: str, label: str) -> str:
     """Validate and uppercase a Snowflake SQL identifier to prevent injection."""
@@ -121,7 +123,10 @@ class SnowflakeDB:
         self.session = session
         if old_session is not None:
             try:
-                await asyncio.to_thread(old_session.close)
+                # Bounded so a stalled close can't hold _connect_lock; the thread finishes on its own.
+                await asyncio.wait_for(asyncio.to_thread(old_session.close), _CLOSE_TIMEOUT_S)
+            except TimeoutError:
+                logger.warning("Timed out closing old Snowflake session; continuing")
             except Exception as e:
                 logger.warning(f"Failed to close Snowflake session: {e}")
 
