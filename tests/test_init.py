@@ -1,5 +1,6 @@
 import logging
 import pathlib
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -525,3 +526,22 @@ def test_main_unknown_authenticator_warns(monkeypatch: pytest.MonkeyPatch) -> No
 
     monkeypatch.setattr("mcp_snowflake_server.server", SimpleNamespace(main=fake_server_main))
     main()  # should not raise
+
+
+def test_import_does_not_configure_root_logging() -> None:
+    """Importing package modules must not attach handlers to the root logger."""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import logging, mcp_snowflake_server, mcp_snowflake_server.db_client, "
+                "mcp_snowflake_server.server; "
+                "assert not logging.root.handlers, logging.root.handlers"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
