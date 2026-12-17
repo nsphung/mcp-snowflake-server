@@ -57,6 +57,8 @@ _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*$")
 _SESSION_LOST_CODES = {
     int(code)
     for code in (
+        sf_net.ID_TOKEN_EXPIRED_GS_CODE,
+        "390111",  # Session no longer exists; no connector constant.
         sf_net.SESSION_EXPIRED_GS_CODE,
         sf_net.MASTER_TOKEN_NOTFOUND_GS_CODE,
         sf_net.MASTER_TOKEN_EXPIRED_GS_CODE,

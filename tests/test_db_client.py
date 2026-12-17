@@ -226,7 +226,7 @@ async def test_expired_during_query_retries_once_on_new_session() -> None:
 
 
 @pytest.mark.parametrize("retry", [True, False])
-@pytest.mark.parametrize("code", [390112, 390113, 390114, 390115])
+@pytest.mark.parametrize("code", [390110, 390111, 390112, 390113, 390114, 390115])
 @pytest.mark.parametrize("connector_error", [True, False])
 async def test_failed_token_renewal_marks_session_expired(
     retry: bool, code: int, connector_error: bool
