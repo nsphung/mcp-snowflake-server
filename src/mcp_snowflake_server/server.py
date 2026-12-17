@@ -24,11 +24,6 @@ FULLY_QUALIFIED_NAME_PARTS = 3
 
 DEFAULT_MAX_RESULT_BYTES = 8 * 1024 * 1024
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    handlers=[logging.StreamHandler()],
-)
 logger = logging.getLogger("mcp_snowflake_server")
 
 
@@ -406,11 +401,19 @@ async def prefetch_tables(db: SnowflakeDB, credentials: ConnectionConfig) -> dic
 
 
 def _setup_logging(log_dir: str | None, log_level: str) -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+        handlers=[logging.StreamHandler()],
+    )
     if log_dir:
         os.makedirs(log_dir, exist_ok=True)
-        logger.handlers.append(
-            logging.FileHandler(os.path.join(log_dir, "mcp_snowflake_server.log"))
-        )
+        log_file = os.path.abspath(os.path.join(log_dir, "mcp_snowflake_server.log"))
+        if not any(
+            isinstance(h, logging.FileHandler) and h.baseFilename == log_file
+            for h in logger.handlers
+        ):
+            logger.addHandler(logging.FileHandler(log_file))
     if log_level:
         logger.setLevel(log_level)
 

@@ -76,12 +76,6 @@ def _validate_identifier(name: str, label: str) -> str:
     return name.upper()
 
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    handlers=[logging.StreamHandler()],
-)
 logger = logging.getLogger("mcp_snowflake_server")
 
 

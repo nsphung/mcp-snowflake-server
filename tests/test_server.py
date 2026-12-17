@@ -1,5 +1,6 @@
 import asyncio
 import importlib.metadata
+import logging
 import pathlib
 import tomllib
 from collections.abc import AsyncIterator
@@ -18,6 +19,7 @@ from mcp_snowflake_server.server import (
     _dispatch_tool_call,
     _load_exclusion_from_file,
     _resolve_resource,
+    _setup_logging,
     handle_append_insight,
     handle_create_table,
     handle_describe_table,
@@ -614,6 +616,21 @@ def test_load_exclusion_missing_pattern_returns_empty(tmp_path: pathlib.Path) ->
     config_file = tmp_path / "config.json"
     config_file.write_text('{"hello": "world"}')
     assert _load_exclusion_from_file(str(config_file)) == {}
+
+
+def test_setup_logging_adds_file_handler_once(tmp_path: pathlib.Path) -> None:
+    logger = logging.getLogger("mcp_snowflake_server")
+    old_level = logger.level
+    _setup_logging(str(tmp_path), "INFO")
+    _setup_logging(str(tmp_path), "INFO")
+    file_handlers = [h for h in logger.handlers if isinstance(h, logging.FileHandler)]
+    try:
+        assert len(file_handlers) == 1
+    finally:
+        for h in file_handlers:
+            logger.removeHandler(h)
+            h.close()
+        logger.setLevel(old_level)
 
 
 # ── _resolve_resource ─────────────────────────────────────────────────────────

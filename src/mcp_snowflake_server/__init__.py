@@ -10,7 +10,7 @@ import dotenv
 import snowflake.connector
 
 from . import server, write_detector
-from .server import DEFAULT_MAX_RESULT_BYTES
+from .server import DEFAULT_MAX_RESULT_BYTES, _setup_logging
 
 
 logger = logging.getLogger("mcp_snowflake_server")
@@ -309,6 +309,7 @@ def main() -> None:
     connection_args_from_env = _connection_args_from_env()
 
     server_args, connection_args = parse_args()
+    _setup_logging(server_args["log_dir"], server_args["log_level"])
 
     # Check if TOML configuration is requested
     if server_args.get("connections_file") and server_args.get("connection_name"):
