@@ -3,6 +3,7 @@ import json
 import logging
 import os
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from functools import wraps
 from typing import cast
 
@@ -400,12 +401,18 @@ async def prefetch_tables(db: SnowflakeDB, credentials: ConnectionConfig) -> dic
         raise
 
 
+class _ISOFormatter(logging.Formatter):
+    def formatTime(self, record: logging.LogRecord, datefmt: str | None = None) -> str:
+        return (
+            datetime.fromtimestamp(record.created).astimezone().isoformat(timespec="milliseconds")
+        )
+
+
 def _setup_logging(log_dir: str | None, log_level: str) -> None:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-        handlers=[logging.StreamHandler()],
-    )
+    formatter = _ISOFormatter("%(asctime)s [%(process)d] - %(name)s - %(levelname)s - %(message)s")
+    stream_handler = logging.StreamHandler()
+    stream_handler.setFormatter(formatter)
+    logging.basicConfig(level=logging.INFO, handlers=[stream_handler])
     if log_dir:
         os.makedirs(log_dir, exist_ok=True)
         log_file = os.path.abspath(os.path.join(log_dir, "mcp_snowflake_server.log"))
@@ -413,7 +420,9 @@ def _setup_logging(log_dir: str | None, log_level: str) -> None:
             isinstance(h, logging.FileHandler) and h.baseFilename == log_file
             for h in logger.handlers
         ):
-            logger.addHandler(logging.FileHandler(log_file))
+            file_handler = logging.FileHandler(log_file)
+            file_handler.setFormatter(formatter)
+            logger.addHandler(file_handler)
     if log_level:
         logger.setLevel(log_level)
 

@@ -1,7 +1,9 @@
 import asyncio
 import importlib.metadata
 import logging
+import os
 import pathlib
+import re
 import tomllib
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -626,11 +628,22 @@ def test_setup_logging_adds_file_handler_once(tmp_path: pathlib.Path) -> None:
     file_handlers = [h for h in logger.handlers if isinstance(h, logging.FileHandler)]
     try:
         assert len(file_handlers) == 1
+        logger.info("hello")
     finally:
         for h in file_handlers:
             logger.removeHandler(h)
             h.close()
         logger.setLevel(old_level)
+
+    log_lines = (tmp_path / "mcp_snowflake_server.log").read_text().splitlines()
+    assert len(log_lines) == 1
+    match = re.match(
+        r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}[+-]\d{2}:\d{2} "
+        r"\[(\d+)\] - mcp_snowflake_server - INFO - hello$",
+        log_lines[0],
+    )
+    assert match is not None, log_lines[0]
+    assert int(match.group(1)) == os.getpid()
 
 
 # ── _resolve_resource ─────────────────────────────────────────────────────────
