@@ -646,6 +646,7 @@ def test_read_policy_accepts_expanded_read_queries(detector: SQLWriteDetector, q
         "SELECT s.COLLATE('a', 'b')",
         "SELECT s.LEN('a')",
         'SELECT "LEN"(1)',
+        # Snowflake has no built-in INSTR (use POSITION/CHARINDEX), so it may resolve to a UDF.
         "SELECT INSTR('abc', 'b')",
         "SELECT ARG_MIN(v, ts) FROM t",
         "SELECT ARG_MAX(v, ts) FROM t",
