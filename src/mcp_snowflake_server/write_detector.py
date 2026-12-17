@@ -184,9 +184,10 @@ class SQLWriteDetector:
             if call is None:
                 return None
             return f"must be a single SELECT using only supported functions (unsupported: {call})"
-        except RecursionError:
-            return "must be a single SELECT (query is nested too deeply)"
-        except (ParseError, TokenError, ValueError):
+        except (RecursionError, ParseError, TokenError, ValueError) as error:
+            # sqlglot>=30.39 wraps RecursionError in ParseError (tobymao/sqlglot#9548).
+            if isinstance(error, RecursionError) or isinstance(error.__cause__, RecursionError):
+                return "must be a single SELECT (query is nested too deeply)"
             return "must be a single SELECT (could not parse the SQL)"
 
     @classmethod
