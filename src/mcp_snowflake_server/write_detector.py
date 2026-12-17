@@ -169,7 +169,6 @@ class SQLWriteDetector:
 
     def read_query_rejection(self, sql_query: str) -> str | None:
         """Return why read_query rejects the SQL, or None when it is allowed."""
-        generic = "must be a single SELECT without write operations or unsupported functions"
         try:
             writes = self.analyze_query(sql_query)["write_operations"]
             if writes:
@@ -178,18 +177,42 @@ class SQLWriteDetector:
                     f"(found: {', '.join(sorted(writes))})"
                 )
             statements = _parse(sql_query)
-            if (
-                len(statements) != 1
-                or not isinstance(statements[0], exp.Query)
-                or not self._is_read_only(statements[0])
-            ):
-                return generic
+            statement_error = self._statement_rejection(statements)
+            if statement_error is not None:
+                return statement_error
             call = self._unsupported_call(sql_query, statements[0])
             if call is None:
                 return None
             return f"must be a single SELECT using only supported functions (unsupported: {call})"
-        except (ParseError, TokenError, RecursionError, ValueError):
-            return generic
+        except RecursionError:
+            return "must be a single SELECT (query is nested too deeply)"
+        except (ParseError, TokenError, ValueError):
+            return "must be a single SELECT (could not parse the SQL)"
+
+    @classmethod
+    def _statement_rejection(cls, statements: list[exp.Expr]) -> str | None:
+        if not statements:
+            return "must be a single SELECT (query is empty; provide a SELECT statement)"
+        if len(statements) > 1:
+            return (
+                f"must be a single SELECT (found {len(statements)} statements; "
+                "split into separate read_query calls)"
+            )
+        stmt = statements[0]
+        if not isinstance(stmt, exp.Query):
+            # sqlglot parses unsupported SHOW variants (e.g. SHOW GRANTS) as a Command.
+            if isinstance(stmt, (exp.Show, exp.Describe)) or (
+                isinstance(stmt, exp.Command) and str(stmt.this).upper() == "SHOW"
+            ):
+                return (
+                    "must be a single SELECT (only SELECT is supported; for database, schema, "
+                    "table or column metadata use list_databases, list_schemas, list_tables, "
+                    "or describe_table)"
+                )
+            return "must be a single SELECT (only SELECT is supported)"
+        if not cls._is_read_only(stmt):
+            return "must be a single SELECT without write operations or unsupported functions"
+        return None
 
     @staticmethod
     def _is_read_only(root: exp.Expr) -> bool:
