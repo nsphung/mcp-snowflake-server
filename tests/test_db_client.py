@@ -226,7 +226,7 @@ async def test_expired_during_query_retries_once_on_new_session() -> None:
 
 
 @pytest.mark.parametrize("retry", [True, False])
-@pytest.mark.parametrize("code", [390112, 390113, 390114, 390115])
+@pytest.mark.parametrize("code", [390110, 390111, 390112, 390113, 390114, 390115])
 @pytest.mark.parametrize("connector_error", [True, False])
 async def test_failed_token_renewal_marks_session_expired(
     retry: bool, code: int, connector_error: bool
@@ -441,6 +441,29 @@ async def test_init_database_keeps_new_session_when_old_close_fails(
 
     assert db.session is new
     assert "Failed to close Snowflake session: close failed" in caplog.text
+
+
+async def test_stalled_old_session_close_does_not_block_reconnect(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    db, old = _mock_db()
+    old.connection.is_closed.return_value = True
+    release = threading.Event()
+    old.close.side_effect = lambda: release.wait(timeout=5)
+    new = MagicMock()
+    try:
+        with (
+            patch("mcp_snowflake_server.db_client.Session") as session_cls,
+            patch("mcp_snowflake_server.db_client._CLOSE_TIMEOUT_S", 0.05),
+        ):
+            session_cls.builder.configs.return_value.create.return_value = new
+            await asyncio.wait_for(db._ensure_session(), timeout=2)
+
+        assert db.session is new
+        assert not db._connect_lock.locked()
+        assert "Timed out closing old Snowflake session" in caplog.text
+    finally:
+        release.set()
 
 
 @pytest.mark.parametrize("outcome", ["success", "connect_error", "close_error"])

@@ -57,12 +57,16 @@ _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*$")
 _SESSION_LOST_CODES = {
     int(code)
     for code in (
+        sf_net.ID_TOKEN_EXPIRED_GS_CODE,
+        "390111",  # Session no longer exists; no connector constant.
         sf_net.SESSION_EXPIRED_GS_CODE,
         sf_net.MASTER_TOKEN_NOTFOUND_GS_CODE,
         sf_net.MASTER_TOKEN_EXPIRED_GS_CODE,
         sf_net.MASTER_TOKEN_INVALD_GS_CODE,
     )
 }
+
+_CLOSE_TIMEOUT_S = 10
 
 
 def _validate_identifier(name: str, label: str) -> str:
@@ -119,7 +123,10 @@ class SnowflakeDB:
         self.session = session
         if old_session is not None:
             try:
-                await asyncio.to_thread(old_session.close)
+                # Bounded so a stalled close can't hold _connect_lock; the thread finishes on its own.
+                await asyncio.wait_for(asyncio.to_thread(old_session.close), _CLOSE_TIMEOUT_S)
+            except TimeoutError:
+                logger.warning("Timed out closing old Snowflake session; continuing")
             except Exception as e:
                 logger.warning(f"Failed to close Snowflake session: {e}")
 
