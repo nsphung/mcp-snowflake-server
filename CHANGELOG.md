@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.18.0](https://github.com/nsphung/mcp-snowflake-server/compare/v0.17.0...v0.18.0) (2026-12-17)
+
+
+### ✨ Features
+
+* include PID and ISO 8601 offset in log format (closes [#140](https://github.com/nsphung/mcp-snowflake-server/issues/140)) ([#202](https://github.com/nsphung/mcp-snowflake-server/issues/202)) ([3c5869c](https://github.com/nsphung/mcp-snowflake-server/commit/3c5869ce541d8b1e4bad526bd0b6499e97fc27b8))
+
+
+### 🐛 Bug Fixes
+
+* Update sqlglot to 30.40.0 and improve error recursion in SQLWriteDetector ([#200](https://github.com/nsphung/mcp-snowflake-server/issues/200)) ([5915b77](https://github.com/nsphung/mcp-snowflake-server/commit/5915b77fa46c738fd0588cd3d38d351786139461))
+
 ## [0.17.0](https://github.com/nsphung/mcp-snowflake-server/compare/v0.16.1...v0.17.0) (2026-12-17)
 
 
