@@ -119,7 +119,9 @@ async def handle_list_databases(
     max_rows: int | None = None,
     max_result_bytes: int | None = None,
 ) -> list[ResponseType]:
-    query = 'SHOW TERSE DATABASES ->> SELECT "name" AS DATABASE_NAME FROM $1'
+    query = (
+        f'SHOW TERSE DATABASES LIMIT {_SHOW_ROW_LIMIT} ->> SELECT "name" AS DATABASE_NAME FROM $1'
+    )
     result = await _fetch_data(
         db,
         query,
@@ -164,7 +166,10 @@ async def handle_list_schemas(
         raise ValueError("Missing required 'database' parameter")
 
     database = _validate_identifier(arguments["database"], "database")
-    query = f'SHOW TERSE SCHEMAS IN DATABASE {database} ->> SELECT "name" AS SCHEMA_NAME FROM $1'
+    query = (
+        f'SHOW TERSE SCHEMAS IN DATABASE "{database}" LIMIT {_SHOW_ROW_LIMIT}'
+        ' ->> SELECT "name" AS SCHEMA_NAME FROM $1'
+    )
     result = await _fetch_data(
         db,
         query,
@@ -213,7 +218,7 @@ async def handle_list_tables(
     schema = _validate_identifier(arguments["schema"], "schema")
 
     # SHOW OBJECTS includes both tables and views, matching INFORMATION_SCHEMA.TABLES.
-    query = f"""SHOW OBJECTS IN SCHEMA {database}.{schema}
+    query = f"""SHOW OBJECTS IN SCHEMA "{database}"."{schema}"
         ->> SELECT "database_name" AS TABLE_CATALOG, "schema_name" AS TABLE_SCHEMA,
             "name" AS TABLE_NAME, NULLIF("comment", '') AS COMMENT FROM $1"""
     result = await _fetch_data(
@@ -271,9 +276,12 @@ async def handle_describe_table(
     schema_name = _validate_identifier(split_identifier[1], "schema")
     table_name = _validate_identifier(split_identifier[2], "table")
 
-    query = f"""DESCRIBE TABLE {database_name}.{schema_name}.{table_name}
+    # Quoted so reserved words (e.g. SELECT) parse; DATA_TYPE matches INFORMATION_SCHEMA (NUMBER, TEXT).
+    query = f"""DESCRIBE TABLE "{database_name}"."{schema_name}"."{table_name}"
         ->> SELECT "name" AS COLUMN_NAME, "default" AS COLUMN_DEFAULT,
-            IFF("null?" = 'Y', 'YES', 'NO') AS IS_NULLABLE, "type" AS DATA_TYPE,
+            IFF("null?" = 'Y', 'YES', 'NO') AS IS_NULLABLE,
+            IFF(SPLIT_PART("type", '(', 1) = 'VARCHAR', 'TEXT', SPLIT_PART("type", '(', 1))
+                AS DATA_TYPE,
             NULLIF("comment", '') AS COMMENT FROM $1"""
     result = await _fetch_data(
         db,
@@ -387,31 +395,44 @@ async def prefetch_tables(db: SnowflakeDB, credentials: ConnectionConfig) -> dic
         db_name = _validate_identifier(str(credentials["database"]), "database")
         schema_name = _validate_identifier(str(credentials["schema"]), "schema")
         # INFORMATION_SCHEMA for both: SHOW OBJECTS caps at 10k rows and would orphan column rows.
-        (table_results, _), (column_results, _) = await asyncio.gather(
-            db.execute_query(
-                f"""SELECT table_name, comment
-                    FROM {db_name}.information_schema.tables
-                    WHERE table_schema = '{schema_name}'"""
+        queries = [
+            asyncio.ensure_future(
+                db.execute_query(
+                    f"""SELECT table_name, comment
+                        FROM "{db_name}".information_schema.tables
+                        WHERE table_schema = '{schema_name}'"""
+                )
             ),
-            db.execute_query(
-                f"""SELECT table_name, column_name, data_type, comment
-                    FROM {db_name}.information_schema.columns
-                    WHERE table_schema = '{schema_name}'"""
+            asyncio.ensure_future(
+                db.execute_query(
+                    f"""SELECT table_name, column_name, data_type, comment
+                        FROM "{db_name}".information_schema.columns
+                        WHERE table_schema = '{schema_name}'"""
+                )
             ),
-        )
+        ]
+        try:
+            (table_results, _), (column_results, _) = await asyncio.gather(*queries)
+        except BaseException:
+            # Don't let the caller close the connection while a sibling still holds a cursor.
+            for task in queries:
+                task.cancel()
+            await asyncio.gather(*queries, return_exceptions=True)
+            raise
 
         tables_brief: dict[str, object] = {}
         for row in table_results:
             tables_brief[str(row["TABLE_NAME"])] = cast(dict[str, object], {**row, "COLUMNS": {}})
 
         for row in column_results:
+            # The two queries aren't one snapshot; skip columns of tables created in between.
+            if (table_entry := tables_brief.get(str(row["TABLE_NAME"]))) is None:
+                continue
             row_without_table_name: dict[str, object] = {
                 k: v for k, v in row.items() if k != "TABLE_NAME"
             }
-            table_entry = cast(dict[str, object], tables_brief[str(row["TABLE_NAME"])])
-            cast(dict[str, object], table_entry["COLUMNS"])[str(row["COLUMN_NAME"])] = (
-                row_without_table_name
-            )
+            columns = cast(dict[str, object], cast(dict[str, object], table_entry)["COLUMNS"])
+            columns[str(row["COLUMN_NAME"])] = row_without_table_name
 
         return tables_brief
 

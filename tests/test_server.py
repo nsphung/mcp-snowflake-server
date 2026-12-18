@@ -271,6 +271,38 @@ async def test_describe_table_basic(fake_db: SnowflakeDB, patched_sql: dict) -> 
     assert "ID" in text
 
 
+async def test_describe_table_quotes_identifiers_and_normalizes_type() -> None:
+    db = _bounded_db()
+    await handle_describe_table({"table_name": "from.select.order"}, db, exclude_json_results=True)
+    query = db.execute_bounded_query.await_args.args[0]
+    assert 'DESCRIBE TABLE "FROM"."SELECT"."ORDER"' in query
+    assert (
+        "IFF(SPLIT_PART(\"type\", '(', 1) = 'VARCHAR', 'TEXT', SPLIT_PART(\"type\", '(', 1))"
+        in query
+    )
+
+
+async def test_show_tools_quote_identifiers_and_cap_rows() -> None:
+    db = _bounded_db()
+    await handle_list_databases(None, db, exclude_json_results=True)
+    await handle_list_schemas({"database": "order"}, db, exclude_json_results=True)
+    await handle_list_tables(
+        {"database": "order", "schema": "select"}, db, exclude_json_results=True
+    )
+    databases, schemas, tables = (c.args[0] for c in db.execute_bounded_query.await_args_list)
+    assert "SHOW TERSE DATABASES LIMIT 10000 " in databases
+    assert 'SHOW TERSE SCHEMAS IN DATABASE "ORDER" LIMIT 10000 ' in schemas
+    assert 'SHOW OBJECTS IN SCHEMA "ORDER"."SELECT"' in tables
+
+
+async def test_prefetch_tables_quotes_database() -> None:
+    db = MagicMock(spec=SnowflakeDB)
+    db.execute_query = AsyncMock(return_value=([], "data-id"))
+    await prefetch_tables(db, {"database": "order", "schema": "public"})
+    for call in db.execute_query.await_args_list:
+        assert '"ORDER".information_schema.' in call.args[0]
+
+
 async def test_describe_table_exclude_json(fake_db: SnowflakeDB, patched_sql: dict) -> None:
     patched_sql["DESCRIBE TABLE"] = lambda s: s.create_dataframe(
         [["ID", None, "YES", "NUMBER(38,0)", None]],
@@ -705,6 +737,45 @@ async def test_prefetch_tables_basic(fake_db: SnowflakeDB, patched_sql: dict) ->
     orders = cast(dict[str, object], result["ORDERS"])
     columns = cast(dict[str, object], orders["COLUMNS"])
     assert "ID" in columns
+
+
+async def test_prefetch_tables_skips_columns_of_unknown_tables(
+    fake_db: SnowflakeDB, patched_sql: dict
+) -> None:
+    patched_sql["information_schema.tables"] = lambda s: s.create_dataframe(
+        [["ORDERS", None]], schema=["TABLE_NAME", "COMMENT"]
+    )
+    patched_sql["information_schema.columns"] = lambda s: s.create_dataframe(
+        [["NEW_TABLE", "X", "NUMBER", None], ["ORDERS", "ID", "NUMBER", None]],
+        schema=["TABLE_NAME", "COLUMN_NAME", "DATA_TYPE", "COMMENT"],
+    )
+    result = await prefetch_tables(fake_db, {"database": "mydb", "schema": "public"})
+    assert list(result) == ["ORDERS"]
+    orders = cast(dict[str, object], result["ORDERS"])
+    assert list(cast(dict[str, object], orders["COLUMNS"])) == ["ID"]
+
+
+async def test_prefetch_tables_cancels_sibling_query_on_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = SnowflakeDB({})
+    sibling_cancelled = asyncio.Event()
+
+    async def fake_execute_query(query: str) -> tuple[list[dict[str, object]], str]:
+        if "information_schema.tables" in query:
+            await asyncio.sleep(0)
+            raise RuntimeError("tables failed")
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            sibling_cancelled.set()
+            raise
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr(db, "execute_query", fake_execute_query)
+    with pytest.raises(RuntimeError, match="tables failed"):
+        await prefetch_tables(db, {"database": "mydb", "schema": "public"})
+    assert sibling_cancelled.is_set()
 
 
 async def test_prefetch_tables_invalid_credentials_raises(fake_db: SnowflakeDB) -> None:

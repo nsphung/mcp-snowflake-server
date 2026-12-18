@@ -121,6 +121,110 @@ def test_parse_args_private_key_options(monkeypatch: pytest.MonkeyPatch) -> None
     assert connection_args["private_key_password"] == "secret"
 
 
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--private_key_password", "canonical", "--private_key_file_pwd", "legacy"],
+        ["--private_key_file_pwd", "legacy", "--private_key_password", "canonical"],
+    ],
+)
+def test_parse_args_canonical_private_key_password_wins(
+    monkeypatch: pytest.MonkeyPatch, argv: list[str]
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["prog", *argv])
+    _, connection_args = parse_args()
+    assert connection_args["private_key_password"] == "canonical"
+
+
+@pytest.mark.parametrize(
+    "extra_env,cli,expected",
+    [
+        ({}, ["--cert_revocation_check_mode", "ADVISORY"], "ADVISORY"),
+        (
+            {},
+            ["--cert_revocation_check_mode", "ADVISORY", "--crl_check_mode", "DISABLED"],
+            "DISABLED",
+        ),
+        ({"SNOWFLAKE_CERT_REVOCATION_CHECK_MODE": "ADVISORY"}, [], "ADVISORY"),
+        (
+            {"SNOWFLAKE_CRL_CHECK_MODE": "DISABLED"},
+            ["--cert_revocation_check_mode", "ENABLED"],
+            "ENABLED",
+        ),
+        ({}, [], "ENABLED"),
+    ],
+)
+def test_main_normalizes_legacy_crl_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    extra_env: dict[str, str],
+    cli: list[str],
+    expected: str,
+) -> None:
+    env = {
+        "SNOWFLAKE_DATABASE": "DB",
+        "SNOWFLAKE_SCHEMA": "SCH",
+        "SNOWFLAKE_ACCOUNT": "acct",
+        "SNOWFLAKE_USER": "alice",
+        "SNOWFLAKE_AUTHENTICATOR": "externalbrowser",
+        **extra_env,
+    }
+    monkeypatch.setattr(
+        "mcp_snowflake_server.os.getenv",
+        lambda key, default=None: env.get(key, default),
+    )
+    monkeypatch.setattr(sys, "argv", ["prog", *cli])
+
+    captured: dict[str, object] = {}
+
+    async def fake_server_main(**kwargs: object) -> None:
+        captured.update(kwargs)
+
+    monkeypatch.setattr("mcp_snowflake_server.server", SimpleNamespace(main=fake_server_main))
+
+    main()
+
+    connection_args = captured["connection_args"]
+    assert isinstance(connection_args, dict)
+    assert connection_args["crl_check_mode"] == expected
+    assert "cert_revocation_check_mode" not in connection_args
+
+
+def test_main_toml_legacy_crl_mode_overrides_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    toml_file = tmp_path / "connections.toml"
+    write_toml(toml_file, '[dev]\ncert_revocation_check_mode = "ENABLED"\n')
+    env = {
+        "SNOWFLAKE_DATABASE": "DB",
+        "SNOWFLAKE_SCHEMA": "SCH",
+        "SNOWFLAKE_ACCOUNT": "acct",
+        "SNOWFLAKE_USER": "alice",
+        "SNOWFLAKE_AUTHENTICATOR": "externalbrowser",
+        "SNOWFLAKE_CRL_CHECK_MODE": "DISABLED",
+    }
+    monkeypatch.setattr(
+        "mcp_snowflake_server.os.getenv",
+        lambda key, default=None: env.get(key, default),
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["prog", "--connections-file", str(toml_file), "--connection-name", "dev"]
+    )
+
+    captured: dict[str, object] = {}
+
+    async def fake_server_main(**kwargs: object) -> None:
+        captured.update(kwargs)
+
+    monkeypatch.setattr("mcp_snowflake_server.server", SimpleNamespace(main=fake_server_main))
+
+    main()
+
+    connection_args = captured["connection_args"]
+    assert isinstance(connection_args, dict)
+    assert connection_args["crl_check_mode"] == "ENABLED"
+    assert "cert_revocation_check_mode" not in connection_args
+
+
 def test_parse_args_connection_file_and_name(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         sys,
@@ -199,11 +303,18 @@ def test_main_uses_toml_precedence_and_runs_server(
         '[dev]\ndatabase = "TOML_DB"\nschema = "TOML_SCHEMA"\nuser = "toml_user"\naccount = "toml_account"\nauthenticator = "externalbrowser"\ncrl_check_mode = "ADVISORY"\n',
     )
 
-    monkeypatch.setenv("SNOWFLAKE_DATABASE", "ENV_DB")
-    monkeypatch.setenv("SNOWFLAKE_SCHEMA", "ENV_SCHEMA")
-    monkeypatch.setenv("SNOWFLAKE_USER", "env_user")
-    monkeypatch.setenv("SNOWFLAKE_PRIVATE_KEY_FILE", "/env/key.p8")
-    monkeypatch.setenv("SNOWFLAKE_PRIVATE_KEY_FILE_PWD", "env-secret")
+    env = {
+        "SNOWFLAKE_DATABASE": "ENV_DB",
+        "SNOWFLAKE_SCHEMA": "ENV_SCHEMA",
+        "SNOWFLAKE_USER": "env_user",
+        "SNOWFLAKE_PRIVATE_KEY_FILE": "/env/key.p8",
+        "SNOWFLAKE_PRIVATE_KEY_FILE_PWD": "env-secret",
+    }
+    # Isolated from the shell/.env, which may set SNOWFLAKE_PRIVATE_KEY_PASSWORD.
+    monkeypatch.setattr(
+        "mcp_snowflake_server.os.getenv",
+        lambda key, default=None: env.get(key, default),
+    )
     monkeypatch.setattr(
         sys,
         "argv",

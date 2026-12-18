@@ -49,6 +49,10 @@ def load_connection_from_toml(toml_file: str, connection_name: str) -> dict[str,
         connection_config.setdefault(
             "private_key_password", connection_config.pop("private_key_file_pwd")
         )
+    if "cert_revocation_check_mode" in connection_config:
+        connection_config.setdefault(
+            "crl_check_mode", connection_config.pop("cert_revocation_check_mode")
+        )
 
     return connection_config
 
@@ -181,9 +185,13 @@ def parse_args() -> tuple[dict[str, Any], dict[str, Any]]:
     if args.private_key_file:
         connection_args["private_key_file"] = args.private_key_file
 
-    # Map legacy CLI flag to connector 5.x parameter name to avoid DeprecationWarning.
+    # Map legacy CLI flags to connector 5.x parameter names; canonical names win if both are set.
     if args.private_key_file_pwd:
-        connection_args["private_key_password"] = args.private_key_file_pwd
+        connection_args.setdefault("private_key_password", args.private_key_file_pwd)
+    if "cert_revocation_check_mode" in connection_args:
+        connection_args.setdefault(
+            "crl_check_mode", connection_args.pop("cert_revocation_check_mode")
+        )
 
     return server_args, connection_args
 
@@ -217,9 +225,11 @@ def _connection_args_from_env() -> dict[str, Any]:
         if (value := os.getenv("SNOWFLAKE_" + k.upper()))
     }
 
-    # Legacy env var alias mapped to connector 5.x parameter name (new name wins if both set).
+    # Legacy env var aliases mapped to connector 5.x parameter names (new names win if both set).
     if value := os.getenv("SNOWFLAKE_PRIVATE_KEY_FILE_PWD"):
         args.setdefault("private_key_password", value)
+    if value := os.getenv("SNOWFLAKE_CERT_REVOCATION_CHECK_MODE"):
+        args.setdefault("crl_check_mode", value)
 
     return args
 

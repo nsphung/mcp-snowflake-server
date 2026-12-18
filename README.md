@@ -252,7 +252,7 @@ Or in a TOML connection entry: `authenticator = "externalbrowser"`
 
 The server sets `client_session_keep_alive = true` by default so the session (and its login) stays valid while idle; set it to `false` in the TOML entry (or `SNOWFLAKE_CLIENT_SESSION_KEEP_ALIVE=false`, or `--client_session_keep_alive false`) to opt out.
 
-The server sets `crl_check_mode = "ENABLED"` by default, so it refuses to connect when a certificate revocation check fails. Set `crl_check_mode = "ADVISORY"` (connect anyway when the check cannot complete) or `"DISABLED"` to relax it. `ocsp_fail_open` is no longer supported: snowflake-connector-python 5.x ignores it and logs an "Unknown parameter" warning. Use `crl_check_mode` instead.
+The server sets `crl_check_mode = "ENABLED"` by default, so it refuses to connect when a certificate revocation check fails. Set `crl_check_mode = "ADVISORY"` (connect anyway when the check cannot complete) or `"DISABLED"` to relax it. `ocsp_fail_open` is no longer supported. If it reaches the connector (CLI argument or TOML), snowflake-connector-python 5.x ignores it and logs an "Unknown parameter" warning. The `SNOWFLAKE_OCSP_FAIL_OPEN` environment variable is dropped before connecting, and the server still defaults to `ENABLED`. Use `crl_check_mode` (environment variable `SNOWFLAKE_CRL_CHECK_MODE`) instead.
 
 ### OAuth 2.0 Client Credentials
 
