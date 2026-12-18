@@ -11,7 +11,8 @@ dependencies = [
   "mcp==2.3.0",
   "jsonschema>=4.25.1", # tool input validation; mcp v2 low-level Server dropped it
   "python-dotenv==1.2.4",
-  "snowflake-snowpark-python[pandas]==1.59.0",
+  "pyyaml>=6.0",
+  "snowflake-connector-python==5.4.0",
   "sqlglot==30.40.0",
 ]
 
@@ -44,19 +45,12 @@ build-backend = "hatchling.build"
 [tool.uv]
 constraint-dependencies = [
   "python-multipart>=0.0.31",
-  "urllib3>=2.8.0",
   "protobuf>=5.29.6",
   "starlette>=1.3.1",
   "PyJWT>=2.15.0",
-  "requests>=2.33.0",
-  "wheel>=0.46.2",
   "idna>=3.15",
   "cryptography>=50.0.0",
-  "pyarrow>=23.0.1",
-  "setuptools>=84.1.0",
   "anyio>=4.14.2",
-  "certifi>=2026.10.23",
-  "filelock>=4.2.1",
 ]
 
 [dependency-groups]
@@ -68,7 +62,6 @@ dev = [
   "pytest>=8.3",
   "pytest-asyncio>=0.26",
   "pytest-cov>=6.0",
-  "snowflake-snowpark-python[localtest]==1.59.0",
   "prek==0.6.1",
 ]
 
@@ -131,8 +124,6 @@ check_untyped_defs = true
 disallow_incomplete_defs = true
 disallow_untyped_calls = true
 disallow_untyped_defs = true
-follow_imports = 'skip'
-ignore_missing_imports = true
 show_column_numbers = true
 show_error_codes = true
 warn_unused_ignores = true

@@ -118,7 +118,7 @@ def test_parse_args_private_key_options(monkeypatch: pytest.MonkeyPatch) -> None
     )
     _, connection_args = parse_args()
     assert connection_args["private_key_file"] == "/tmp/key.p8"
-    assert connection_args["private_key_file_pwd"] == "secret"
+    assert connection_args["private_key_password"] == "secret"
 
 
 def test_parse_args_connection_file_and_name(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -196,7 +196,7 @@ def test_main_uses_toml_precedence_and_runs_server(
     toml_file = tmp_path / "connections.toml"
     write_toml(
         toml_file,
-        '[dev]\ndatabase = "TOML_DB"\nschema = "TOML_SCHEMA"\nuser = "toml_user"\naccount = "toml_account"\nauthenticator = "externalbrowser"\nocsp_fail_open = true\n',
+        '[dev]\ndatabase = "TOML_DB"\nschema = "TOML_SCHEMA"\nuser = "toml_user"\naccount = "toml_account"\nauthenticator = "externalbrowser"\ncrl_check_mode = "ADVISORY"\n',
     )
 
     monkeypatch.setenv("SNOWFLAKE_DATABASE", "ENV_DB")
@@ -232,7 +232,41 @@ def test_main_uses_toml_precedence_and_runs_server(
     assert connection_args["database"] == "TOML_DB"
     assert connection_args["schema"] == "TOML_SCHEMA"
     assert connection_args["user"] == "toml_user"
-    assert connection_args["ocsp_fail_open"] is True
+    assert connection_args["private_key_password"] == "env-secret"
+    assert connection_args["crl_check_mode"] == "ADVISORY"
+
+
+def test_main_toml_private_key_file_pwd_overrides_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    toml_file = tmp_path / "connections.toml"
+    write_toml(
+        toml_file,
+        '[dev]\ndatabase = "TOML_DB"\nschema = "TOML_SCHEMA"\nuser = "toml_user"\n'
+        'account = "toml_account"\nauthenticator = "snowflake_jwt"\n'
+        'private_key_file = "/toml/key.p8"\nprivate_key_file_pwd = "toml-secret"\n',
+    )
+
+    monkeypatch.setenv("SNOWFLAKE_PRIVATE_KEY_FILE_PWD", "env-secret")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["prog", "--connections-file", str(toml_file), "--connection-name", "dev"],
+    )
+
+    captured: dict[str, object] = {}
+
+    async def fake_server_main(**kwargs: object) -> None:
+        captured.update(kwargs)
+
+    monkeypatch.setattr("mcp_snowflake_server.server", SimpleNamespace(main=fake_server_main))
+
+    main()
+
+    connection_args = captured["connection_args"]
+    assert isinstance(connection_args, dict)
+    assert connection_args["private_key_password"] == "toml-secret"
+    assert "private_key_file_pwd" not in connection_args
 
 
 @pytest.mark.parametrize(
@@ -278,7 +312,6 @@ def test_main_missing_authenticator_defaults_to_snowflake(
     connection_args = captured.get("connection_args")
     assert isinstance(connection_args, dict)
     assert connection_args.get("authenticator") == "snowflake"
-    assert connection_args["ocsp_fail_open"] is False
     assert any("authenticator" in record.message.lower() for record in caplog.records)
 
 
@@ -318,11 +351,15 @@ def test_main_reads_oauth_env_vars(monkeypatch: pytest.MonkeyPatch) -> None:
     assert connection_args["oauth_client_secret"] == "my-secret"
     assert connection_args["oauth_token_request_url"] == "https://example.com/token"
     assert connection_args["oauth_scope"] == "session:role:MY_ROLE"
+    assert connection_args["crl_check_mode"] == "ENABLED"
 
 
-def test_main_oauth_without_scope(monkeypatch: pytest.MonkeyPatch) -> None:
-    """oauth_scope is optional — should not raise when absent."""
+@pytest.mark.parametrize("scope", [None, ""])
+def test_main_oauth_without_scope(monkeypatch: pytest.MonkeyPatch, scope: str | None) -> None:
+    """oauth_scope is optional — absent or blank must not be forwarded."""
     env = {k: v for k, v in _OAUTH_ENV.items() if k != "SNOWFLAKE_OAUTH_SCOPE"}
+    if scope is not None:
+        env["SNOWFLAKE_OAUTH_SCOPE"] = scope
     monkeypatch.setattr(
         "mcp_snowflake_server.os.getenv",
         lambda key, default=None: env.get(key, default),

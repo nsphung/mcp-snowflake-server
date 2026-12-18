@@ -2,7 +2,6 @@ import json
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 
-import pandas as pd
 import pytest
 import yaml
 
@@ -16,8 +15,7 @@ from mcp_snowflake_server.serialization import (
 @pytest.mark.parametrize(
     "value,expected",
     [
-        (pd.NaT, None),
-        (pd.Timestamp("2024-03-15 10:00:00"), "2024-03-15T10:00:00"),
+        (datetime(2024, 3, 15, 10, 0, 0), "2024-03-15T10:00:00"),
         (date(2024, 3, 15), "2024-03-15"),
         (time(13, 30, 0, 123000), "13:30:00.123000"),
         (Decimal("3.14"), 3.14),
@@ -43,9 +41,8 @@ def test_to_json_roundtrip() -> None:
     data = {
         "name": "test",
         "value": Decimal("1.23"),
-        "ts": pd.Timestamp("2024-01-01"),
+        "ts": datetime(2024, 1, 1),
         "dt": date(2024, 1, 1),
-        "nat": pd.NaT,
         "nan_val": float("nan"),
         "t": time(13, 30),
         "rows": [{"k": float("nan")}],
@@ -57,7 +54,6 @@ def test_to_json_roundtrip() -> None:
     assert abs(parsed["value"] - 1.23) < 1e-9  # noqa: PLR2004
     assert parsed["ts"] == "2024-01-01T00:00:00"
     assert parsed["dt"] == "2024-01-01"
-    assert parsed["nat"] is None
     assert parsed["nan_val"] is None
     assert parsed["t"] == "13:30:00"
     assert parsed["rows"] == [{"k": None}]
@@ -73,21 +69,10 @@ def test_to_yaml_returns_str() -> None:
     assert len(result) > 0
 
 
-@pytest.mark.parametrize(
-    "value,expected",
-    [
-        (date(2024, 2, 29), "2024-02-29"),
-        (pd.Timestamp("2024-03-15 10:11:12"), "2024-03-15T10:11:12"),
-        (
-            pd.Timestamp("2024-03-15T10:11:12.123456789+05:30"),
-            "2024-03-15T10:11:12.123456789+05:30",
-        ),
-    ],
-)
-def test_to_yaml_date_and_pandas_timestamp_are_strings(value: object, expected: str) -> None:
-    parsed = yaml.safe_load(to_yaml({"value": value}))
+def test_to_yaml_date_is_string() -> None:
+    parsed = yaml.safe_load(to_yaml({"value": date(2024, 2, 29)}))
     assert type(parsed["value"]) is str
-    assert parsed["value"] == expected
+    assert parsed["value"] == "2024-02-29"
 
 
 @pytest.mark.parametrize(
@@ -103,8 +88,8 @@ def test_to_yaml_datetime_roundtrip(value: datetime) -> None:
     assert parsed["value"] == value
 
 
-def test_to_yaml_nat_is_null() -> None:
-    result = to_yaml({"ts": pd.NaT})
+def test_to_yaml_nan_is_null() -> None:
+    result = to_yaml({"v": float("nan")})
     assert "null" in result or result.strip().endswith(":")
 
 

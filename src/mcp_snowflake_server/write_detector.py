@@ -1,4 +1,5 @@
 import re
+from functools import cache
 
 import sqlglot
 from sqlglot import exp
@@ -100,9 +101,17 @@ def _parse(sql: str) -> list[exp.Expr]:
     return [s for s in statements if s is not None and not isinstance(s, exp.Semicolon)]
 
 
+@cache
 def _allowed_func_types() -> frozenset[type[exp.Func]]:
     # sqlglot renames built-ins (IFF -> If, GET -> GetExtract), so allow the types they parse to.
-    types: set[type[exp.Func]] = set()
+    types: set[type[exp.Func]] = {
+        exp.StrToTime,
+        exp.TimeToStr,
+        exp.TsOrDsToDate,
+        exp.TsOrDsToTime,
+        exp.StarMap,
+        exp.DateTrunc,
+    }
     for name in READ_FUNCTIONS:
         for args in ("1", "1, 2", "1, 2, 3", "'a'", ""):
             try:
@@ -115,11 +124,6 @@ def _allowed_func_types() -> frozenset[type[exp.Func]]:
                 if not isinstance(node, exp.Anonymous)
             )
     return frozenset(types)
-
-
-_ALLOWED_FUNC_TYPES = _allowed_func_types() | frozenset(
-    (exp.StrToTime, exp.TimeToStr, exp.TsOrDsToDate, exp.TsOrDsToTime, exp.StarMap, exp.DateTrunc)
-)
 
 
 class SQLWriteDetector:
@@ -282,7 +286,7 @@ class SQLWriteDetector:
             else:
                 label = str(node.sql_name())
                 names = set(type(node).sql_names())
-                allowed = type(node) in _ALLOWED_FUNC_TYPES
+                allowed = type(node) in _allowed_func_types()
             if allowed or (
                 names & _MATCH_RECOGNIZE_FUNCTIONS
                 and isinstance(
