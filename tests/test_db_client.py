@@ -1,26 +1,37 @@
 import asyncio
 import logging
-import threading
-from collections.abc import Callable
-from unittest.mock import MagicMock, patch
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
 
-import pandas as pd
 import pytest
-from snowflake.connector.errors import OperationalError
-from snowflake.snowpark.exceptions import SnowparkSQLException
+from snowflake.connector.errors import (
+    DatabaseError,
+    OperationalError,
+    ProgrammingError,
+    ReauthenticationRequest,
+)
 
 from mcp_snowflake_server.db_client import SnowflakeDB, _validate_identifier
 from mcp_snowflake_server.serialization import to_json
 
 
-def _mock_db() -> tuple[SnowflakeDB, MagicMock]:
-    """SnowflakeDB with a live-looking MagicMock session."""
+def _mock_db() -> tuple[SnowflakeDB, MagicMock, MagicMock]:
+    """SnowflakeDB with a live-looking async MagicMock connection and cursor."""
     db = SnowflakeDB({})
-    session = MagicMock()
-    session.connection.is_closed.return_value = False
-    session.connection.expired = False
-    db.session = session
-    return db, session
+    conn = MagicMock()
+    conn.is_closed.return_value = False
+    conn.expired = False
+    conn.close = AsyncMock()
+    cur = MagicMock()
+    cur.execute = AsyncMock()
+    cur.fetchall = AsyncMock(return_value=[])
+    cur.fetchmany = AsyncMock(return_value=[])
+    cm = MagicMock()
+    cm.__aenter__ = AsyncMock(return_value=cur)
+    cm.__aexit__ = AsyncMock(return_value=None)
+    conn.cursor.return_value = cm
+    db.connection = conn
+    return db, conn, cur
 
 
 # ── _validate_identifier (pure, no session) ──────────────────────────────────
@@ -48,18 +59,14 @@ def test_validate_identifier_invalid(bad: str) -> None:
 # ── execute_query ─────────────────────────────────────────────────────────────
 
 
-async def test_execute_query_returns_rows(
-    fake_db: SnowflakeDB, patched_sql: dict, snowpark_session: object
-) -> None:
+async def test_execute_query_returns_rows(fake_db: SnowflakeDB, patched_sql: dict) -> None:
     patched_sql["SELECT 1"] = lambda s: s.create_dataframe([[1]], schema=["VALUE"])
     rows, data_id = await fake_db.execute_query("SELECT 1")
     assert rows == [{"VALUE": 1}]
     assert len(data_id) == 36  # noqa: PLR2004  # UUID length
 
 
-async def test_execute_query_multi_rows(
-    fake_db: SnowflakeDB, patched_sql: dict, snowpark_session: object
-) -> None:
+async def test_execute_query_multi_rows(fake_db: SnowflakeDB, patched_sql: dict) -> None:
     patched_sql["DATABASES"] = lambda s: s.create_dataframe(
         [["DB1"], ["DB2"]], schema=["DATABASE_NAME"]
     )
@@ -70,23 +77,23 @@ async def test_execute_query_multi_rows(
     assert rows[0]["DATABASE_NAME"] == "DB1"
 
 
-@pytest.mark.parametrize("failure_at", ["sql", "to_pandas"])
+@pytest.mark.parametrize("failure_at", ["execute", "fetchall"])
 async def test_execute_query_logs_and_reraises_original_error(
     failure_at: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    db, session = _mock_db()
+    db, _, cur = _mock_db()
     error = RuntimeError("query failed")
-    if failure_at == "sql":
-        session.sql.side_effect = error
+    if failure_at == "execute":
+        cur.execute.side_effect = error
     else:
-        session.sql.return_value.to_pandas.side_effect = error
+        cur.fetchall.side_effect = error
 
     with caplog.at_level(logging.ERROR, logger="mcp_snowflake_server"):
         with pytest.raises(RuntimeError) as exc_info:
             await db.execute_query("SELECT 1")
 
     assert exc_info.value is error
-    session.sql.assert_called_once_with("SELECT 1")
+    cur.execute.assert_called_once_with("SELECT 1")
     assert any(
         record.levelno == logging.ERROR
         and record.message == 'Database error executing "SELECT 1": query failed'
@@ -96,14 +103,13 @@ async def test_execute_query_logs_and_reraises_original_error(
 
 @pytest.mark.parametrize("query", ["SELECT N FROM t;", "SELECT N FROM t ORDER BY N DESC"])
 async def test_execute_bounded_query_preserves_sql_and_row_order(query: str) -> None:
-    db, session = _mock_db()
-    frame = session.sql.return_value
-    frame.to_pandas_batches.return_value = iter([pd.DataFrame({"N": [3, 2, 1]})])
+    db, _, cur = _mock_db()
+    cur.fetchmany.side_effect = [[{"N": 3}, {"N": 2}, {"N": 1}], []]
 
     result = await db.execute_bounded_query(query, max_rows=2)
 
-    session.sql.assert_called_once_with(query)
-    frame.limit.assert_not_called()
+    cur.execute.assert_called_once_with(query)
+    cur.fetchmany.assert_awaited_once_with(3)
     assert result.rows == [{"N": 3}, {"N": 2}]
     assert result.notice is not None
     assert "max_rows=2" in result.notice
@@ -112,8 +118,8 @@ async def test_execute_bounded_query_preserves_sql_and_row_order(query: str) -> 
 async def test_execute_bounded_query_skips_size_serialization_when_unlimited(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    db, session = _mock_db()
-    session.sql.return_value.to_pandas_batches.return_value = iter([pd.DataFrame({"N": [1]})])
+    db, _, cur = _mock_db()
+    cur.fetchmany.side_effect = [[{"N": 1}], []]
     to_json = MagicMock()
     monkeypatch.setattr("mcp_snowflake_server.db_client.to_json", to_json)
 
@@ -126,10 +132,8 @@ async def test_execute_bounded_query_skips_size_serialization_when_unlimited(
 
 @pytest.mark.parametrize("count", [0, 1, 2])
 async def test_execute_bounded_query_exact_row_limit_is_not_truncated(count: int) -> None:
-    db, session = _mock_db()
-    session.sql.return_value.to_pandas_batches.return_value = iter(
-        [pd.DataFrame({"N": list(range(count))})]
-    )
+    db, _, cur = _mock_db()
+    cur.fetchmany.side_effect = [[{"N": i} for i in range(count)], []]
 
     result = await db.execute_bounded_query("SELECT N FROM t", max_rows=2)
 
@@ -138,10 +142,8 @@ async def test_execute_bounded_query_exact_row_limit_is_not_truncated(count: int
 
 
 async def test_execute_bounded_query_exact_byte_budget_and_next_row() -> None:
-    db, session = _mock_db()
-    session.sql.return_value.to_pandas_batches.return_value = iter(
-        [pd.DataFrame({"N": [1]}), pd.DataFrame({"N": [2]})]
-    )
+    db, _, cur = _mock_db()
+    cur.fetchmany.side_effect = [[{"N": 1}], [{"N": 2}], []]
     budget = len(to_json({"N": 1}))
 
     result = await db.execute_bounded_query("SELECT N FROM t", max_bytes=budget)
@@ -151,23 +153,23 @@ async def test_execute_bounded_query_exact_byte_budget_and_next_row() -> None:
     assert f"byte budget={budget}" in result.notice
 
 
-@pytest.mark.parametrize("failure_at", ["sql", "to_pandas_batches"])
+@pytest.mark.parametrize("failure_at", ["execute", "fetchmany"])
 async def test_execute_bounded_query_logs_and_reraises_original_error(
     failure_at: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    db, session = _mock_db()
+    db, _, cur = _mock_db()
     error = RuntimeError("query failed")
-    if failure_at == "sql":
-        session.sql.side_effect = error
+    if failure_at == "execute":
+        cur.execute.side_effect = error
     else:
-        session.sql.return_value.to_pandas_batches.side_effect = error
+        cur.fetchmany.side_effect = error
 
     with caplog.at_level(logging.ERROR, logger="mcp_snowflake_server"):
         with pytest.raises(RuntimeError) as exc_info:
             await db.execute_bounded_query("SELECT 1")
 
     assert exc_info.value is error
-    session.sql.assert_called_once_with("SELECT 1")
+    cur.execute.assert_called_once_with("SELECT 1")
     assert any(
         record.levelno == logging.ERROR
         and record.message == 'Database error executing "SELECT 1": query failed'
@@ -177,161 +179,217 @@ async def test_execute_bounded_query_logs_and_reraises_original_error(
 
 @pytest.mark.parametrize("closed,expired", [(True, False), (False, True)])
 async def test_dead_session_is_closed_and_replaced(closed: bool, expired: bool) -> None:
-    db, old = _mock_db()
-    old.connection.is_closed.return_value = closed
-    old.connection.expired = expired
-    _, new = _mock_db()
-    new.sql.return_value.to_pandas.return_value = pd.DataFrame({"N": [42]})
+    db, old, _ = _mock_db()
+    old.is_closed.return_value = closed
+    old.expired = expired
+    _, new, new_cur = _mock_db()
+    new_cur.fetchall.return_value = [{"N": 42}]
 
-    with patch("mcp_snowflake_server.db_client.Session") as session_cls:
-        session_cls.builder.configs.return_value.create.return_value = new
+    with patch("mcp_snowflake_server.db_client.sf_aio.connect", AsyncMock(return_value=new)):
         rows, _ = await db.execute_query("SELECT 42")
 
-    old.close.assert_called_once()
-    assert db.session is new
+    old.close.assert_awaited_once()
+    assert db.connection is new
     assert rows == [{"N": 42}]
 
 
 async def test_live_session_is_reused() -> None:
-    db, session = _mock_db()
-    session.sql.return_value.to_pandas.return_value = pd.DataFrame({"N": [1]})
+    db, conn, cur = _mock_db()
+    cur.fetchall.return_value = [{"N": 1}]
 
-    with patch("mcp_snowflake_server.db_client.Session") as session_cls:
+    with patch("mcp_snowflake_server.db_client.sf_aio.connect", AsyncMock()) as connect:
         await db.execute_query("SELECT 1")
         await db.execute_query("SELECT 1")
 
-    session_cls.builder.configs.assert_not_called()
-    session.close.assert_not_called()
-    assert db.session is session
+    connect.assert_not_called()
+    conn.close.assert_not_called()
+    assert db.connection is conn
 
 
 async def test_expired_during_query_retries_once_on_new_session() -> None:
-    db, old = _mock_db()
+    db, old, old_cur = _mock_db()
 
-    def expire(_q: str) -> None:
-        old.connection.expired = True
+    async def expire(_q: str) -> None:
+        old.expired = True
         raise RuntimeError("Authentication token has expired")
 
-    old.sql.side_effect = expire
-    _, new = _mock_db()
-    new.sql.return_value.to_pandas_batches.return_value = [pd.DataFrame({"N": [7]})]
+    old_cur.execute.side_effect = expire
+    _, new, new_cur = _mock_db()
+    new_cur.fetchmany.side_effect = [[{"N": 7}], []]
 
-    with patch("mcp_snowflake_server.db_client.Session") as session_cls:
-        session_cls.builder.configs.return_value.create.return_value = new
+    with patch("mcp_snowflake_server.db_client.sf_aio.connect", AsyncMock(return_value=new)):
         result = await db.execute_bounded_query("SELECT 7")
 
     assert result.rows == [{"N": 7}]
-    old.close.assert_called_once()
-    new.sql.assert_called_once_with("SELECT 7")
+    old.close.assert_awaited_once()
+    new_cur.execute.assert_awaited_once_with("SELECT 7")
+
+
+def _reauth_error() -> DatabaseError:
+    # Bypass ReauthenticationRequest.__init__ to avoid its unconditional FutureWarning.
+    error = ReauthenticationRequest.__new__(ReauthenticationRequest)
+    DatabaseError.__init__(error, "Session lost")
+    return error
 
 
 @pytest.mark.parametrize("retry", [True, False])
-@pytest.mark.parametrize("code", [390110, 390111, 390112, 390113, 390114, 390115])
-@pytest.mark.parametrize("connector_error", [True, False])
+@pytest.mark.parametrize(
+    "error",
+    [
+        *(
+            cls("Session lost", errno=code)
+            for cls in (OperationalError, ProgrammingError)
+            for code in (390110, 390111, 390112, 390113, 390114, 390115)
+        ),
+        _reauth_error(),
+    ],
+)
 async def test_failed_token_renewal_marks_session_expired(
-    retry: bool, code: int, connector_error: bool
+    retry: bool, error: DatabaseError
 ) -> None:
-    db, old = _mock_db()
-    error = (
-        OperationalError("Session lost", errno=code)
-        if connector_error
-        else SnowparkSQLException("Session lost", sql_error_code=code)
-    )
-    old.sql.side_effect = error
-    _, new = _mock_db()
-    new.sql.return_value.to_pandas_batches.return_value = [pd.DataFrame({"N": [7]})]
-    new.sql.return_value.to_pandas.return_value = pd.DataFrame({"N": [7]})
+    db, old, old_cur = _mock_db()
+    old_cur.execute.side_effect = error
+    _, new, new_cur = _mock_db()
+    new_cur.fetchmany.side_effect = [[{"N": 7}], []]
+    new_cur.fetchall.return_value = [{"N": 7}]
 
-    with patch("mcp_snowflake_server.db_client.Session") as session_cls:
-        session_cls.builder.configs.return_value.create.return_value = new
+    with patch(
+        "mcp_snowflake_server.db_client.sf_aio.connect", AsyncMock(return_value=new)
+    ) as connect:
         if retry:
             assert (await db.execute_bounded_query("SELECT 7")).rows == [{"N": 7}]
         else:
             with pytest.raises(type(error)) as exc_info:
                 await db.execute_query("INSERT INTO t VALUES (7)")
             assert exc_info.value is error
-            old.sql.assert_called_once_with("INSERT INTO t VALUES (7)")
-            session_cls.builder.configs.assert_not_called()
+            old_cur.execute.assert_awaited_once_with("INSERT INTO t VALUES (7)")
+            connect.assert_not_called()
             rows, _ = await db.execute_query("SELECT 7")
             assert rows == [{"N": 7}]
 
-    old.close.assert_called_once()
-    assert db.session is new
+    old.close.assert_awaited_once()
+    assert db.connection is new
 
 
 async def test_session_lost_during_retry_is_replaced_before_next_query() -> None:
-    db, old = _mock_db()
-    old.sql.side_effect = SnowparkSQLException("Session lost", sql_error_code=390114)
-    _, failed_retry = _mock_db()
-    error = SnowparkSQLException("Session lost again", sql_error_code=390113)
-    failed_retry.sql.side_effect = error
-    _, new = _mock_db()
-    new.sql.return_value.to_pandas_batches.return_value = [pd.DataFrame({"N": [7]})]
+    db, old, old_cur = _mock_db()
+    old_cur.execute.side_effect = ProgrammingError("Session lost", errno=390114)
+    _, failed_retry, failed_cur = _mock_db()
+    error = ProgrammingError("Session lost again", errno=390113)
+    failed_cur.execute.side_effect = error
+    _, new, new_cur = _mock_db()
+    new_cur.fetchmany.side_effect = [[{"N": 7}], []]
 
-    with patch("mcp_snowflake_server.db_client.Session") as session_cls:
-        create = session_cls.builder.configs.return_value.create
-        create.side_effect = [failed_retry, new]
-        with pytest.raises(SnowparkSQLException) as exc_info:
+    with patch(
+        "mcp_snowflake_server.db_client.sf_aio.connect",
+        AsyncMock(side_effect=[failed_retry, new]),
+    ) as connect:
+        with pytest.raises(ProgrammingError) as exc_info:
             await db.execute_bounded_query("SELECT 7")
         assert exc_info.value is error
-        create.assert_called_once()
-        assert failed_retry.connection.expired is True
-        failed_retry.sql.assert_called_once_with("SELECT 7")
+        connect.assert_awaited_once()
+        assert db._connection_expired is True
+        failed_cur.execute.assert_awaited_once_with("SELECT 7")
 
         assert (await db.execute_bounded_query("SELECT 7")).rows == [{"N": 7}]
 
-    old.close.assert_called_once()
-    failed_retry.sql.assert_called_once_with("SELECT 7")
-    failed_retry.close.assert_called_once()
-    assert db.session is new
+    old.close.assert_awaited_once()
+    failed_cur.execute.assert_awaited_once_with("SELECT 7")
+    failed_retry.close.assert_awaited_once()
+    assert db.connection is new
 
 
 async def test_concurrent_expired_reads_reconnect_once_and_both_retry() -> None:
-    db, old = _mock_db()
-    both_running = threading.Barrier(2, timeout=5)
+    db, old, old_cur = _mock_db()
+    arrived = 0
+    both_running = asyncio.Event()
 
-    def expire(_q: str) -> None:
-        both_running.wait()
-        old.connection.expired = True
+    async def expire(_q: str) -> None:
+        nonlocal arrived
+        arrived += 1
+        if arrived == 2:  # noqa: PLR2004
+            both_running.set()
+        await asyncio.wait_for(both_running.wait(), timeout=5)
+        old.expired = True
         raise RuntimeError("Authentication token has expired")
 
-    old.sql.side_effect = expire
-    _, new = _mock_db()
-    new.sql.return_value.to_pandas_batches.return_value = [pd.DataFrame({"N": [7]})]
+    old_cur.execute.side_effect = expire
+    _, new, new_cur = _mock_db()
+    new_cur.fetchmany.side_effect = [[{"N": 7}], [], [{"N": 7}], []]
 
-    with patch("mcp_snowflake_server.db_client.Session") as session_cls:
-        session_cls.builder.configs.return_value.create.return_value = new
+    with patch(
+        "mcp_snowflake_server.db_client.sf_aio.connect", AsyncMock(return_value=new)
+    ) as connect:
         results = await asyncio.gather(
             db.execute_bounded_query("SELECT 7"), db.execute_bounded_query("SELECT 7")
         )
 
     assert [r.rows for r in results] == [[{"N": 7}], [{"N": 7}]]
-    session_cls.builder.configs.return_value.create.assert_called_once()
-    old.close.assert_called_once()
+    connect.assert_awaited_once()
+    old.close.assert_awaited_once()
     new.close.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "second_error",
+    [
+        ProgrammingError("Session lost", errno=390112),
+        OperationalError("Connection is closed"),
+    ],
+)
+async def test_session_lost_read_retries_after_other_task_reconnected(
+    second_error: Exception,
+) -> None:
+    db, old, old_cur = _mock_db()
+    both_running = asyncio.Event()
+    reconnected = asyncio.Event()
+    calls = 0
+
+    # Real connector: a closed connection reports expired=False, and closing old_conn aborts siblings.
+    async def lose_session(_q: str) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await asyncio.wait_for(both_running.wait(), timeout=5)
+            raise ProgrammingError("Session lost", errno=390112)
+        both_running.set()
+        await asyncio.wait_for(reconnected.wait(), timeout=5)
+        raise second_error
+
+    old_cur.execute.side_effect = lose_session
+    old.close.side_effect = reconnected.set
+    _, new, new_cur = _mock_db()
+    new_cur.fetchmany.side_effect = [[{"N": 7}], [], [{"N": 7}], []]
+
+    with patch("mcp_snowflake_server.db_client.sf_aio.connect", AsyncMock(return_value=new)) as c:
+        results = await asyncio.gather(
+            db.execute_bounded_query("SELECT 7"), db.execute_bounded_query("SELECT 7")
+        )
+
+    assert [r.rows for r in results] == [[{"N": 7}], [{"N": 7}]]
+    c.assert_called_once()
 
 
 @pytest.mark.parametrize("failure_at", ["reconnect", "retry"])
 async def test_expired_retry_failure_logs_and_reraises(
     failure_at: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    db, old = _mock_db()
+    db, old, old_cur = _mock_db()
 
-    def expire(_q: str) -> None:
-        old.connection.expired = True
+    async def expire(_q: str) -> None:
+        old.expired = True
         raise RuntimeError("Authentication token has expired")
 
-    old.sql.side_effect = expire
-    _, new = _mock_db()
+    old_cur.execute.side_effect = expire
+    _, new, new_cur = _mock_db()
     error = RuntimeError("retry failed")
 
-    with patch("mcp_snowflake_server.db_client.Session") as session_cls:
-        create = session_cls.builder.configs.return_value.create
+    with patch("mcp_snowflake_server.db_client.sf_aio.connect", AsyncMock()) as connect:
         if failure_at == "reconnect":
-            create.side_effect = error
+            connect.side_effect = error
         else:
-            create.return_value = new
-            new.sql.side_effect = error
+            connect.return_value = new
+            new_cur.execute.side_effect = error
         with caplog.at_level(logging.ERROR, logger="mcp_snowflake_server"):
             with pytest.raises(Exception) as exc_info:
                 await db.execute_bounded_query("SELECT 7")
@@ -345,30 +403,117 @@ async def test_expired_retry_failure_logs_and_reraises(
 
 
 async def test_expired_during_write_is_not_retried() -> None:
-    db, old = _mock_db()
+    db, old, old_cur = _mock_db()
     error = RuntimeError("Authentication token has expired")
 
-    def expire(_q: str) -> None:
-        old.connection.expired = True
+    async def expire(_q: str) -> None:
+        old.expired = True
         raise error
 
-    old.sql.side_effect = expire
+    old_cur.execute.side_effect = expire
 
-    with patch("mcp_snowflake_server.db_client.Session") as session_cls:
+    with patch("mcp_snowflake_server.db_client.sf_aio.connect", AsyncMock()) as connect:
         with pytest.raises(RuntimeError) as exc_info:
             await db.execute_query("INSERT INTO t VALUES (1)")
 
     assert exc_info.value is error
-    session_cls.builder.configs.assert_not_called()
-    old.sql.assert_called_once()
+    connect.assert_not_called()
+    old_cur.execute.assert_awaited_once()
 
 
-def test_close_swallows_errors_and_clears_session() -> None:
-    db, session = _mock_db()
-    session.close.side_effect = RuntimeError("boom")
-    db.close()
-    assert db.session is None
-    db.close()  # no-op when already closed
+async def test_aclose_timeout_logs_and_clears_session(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    db, conn, _ = _mock_db()
+    release = asyncio.Event()
+    conn.close.side_effect = release.wait
+    try:
+        with (
+            patch("mcp_snowflake_server.db_client._CLOSE_TIMEOUT_S", 0.05),
+            caplog.at_level(logging.WARNING, logger="mcp_snowflake_server"),
+        ):
+            await asyncio.wait_for(db.aclose(), timeout=2)
+        assert db.connection is None
+        assert "Timed out closing Snowflake session" in caplog.text
+    finally:
+        release.set()
+
+
+async def test_close_swallows_errors_and_clears_session() -> None:
+    db, conn, _ = _mock_db()
+    conn.close.side_effect = RuntimeError("boom")
+    await db.aclose()
+    assert db.connection is None
+    await db.aclose()  # no-op when already closed
+
+
+async def test_aclose_cancels_inflight_reconnect_and_closes_connection() -> None:
+    db, old, _ = _mock_db()
+    old.expired = True
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_connect(**_kwargs: object) -> MagicMock:
+        started.set()
+        await release.wait()
+        return MagicMock()
+
+    with patch("mcp_snowflake_server.db_client.sf_aio.connect", side_effect=slow_connect):
+        query_task = asyncio.create_task(db.execute_query("SELECT 1"))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        reconnect_task = db.init_task
+        assert reconnect_task is not None and not reconnect_task.done()
+
+        await db.aclose()
+
+        assert reconnect_task.cancelled()
+        assert db.connection is None
+        old.close.assert_awaited_once()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(query_task, timeout=5)
+
+
+async def test_aclose_blocks_queries_and_init_during_and_after_close() -> None:
+    db, conn, _ = _mock_db()
+    closing = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_close() -> None:
+        closing.set()
+        await release.wait()
+
+    conn.close.side_effect = slow_close
+
+    with patch("mcp_snowflake_server.db_client.sf_aio.connect", AsyncMock()) as connect:
+        close_task = asyncio.create_task(db.aclose())
+        await asyncio.wait_for(closing.wait(), timeout=5)
+
+        with pytest.raises(RuntimeError, match="closed"):
+            await db.execute_query("SELECT 1")
+        with pytest.raises(RuntimeError, match="closed"):
+            db.start_init_connection()
+
+        release.set()
+        await asyncio.wait_for(close_task, timeout=5)
+
+        assert db.connection is None
+        with pytest.raises(RuntimeError, match="closed"):
+            await db.execute_query("SELECT 1")
+        connect.assert_not_called()
+
+
+async def test_aclose_while_query_waits_on_connect_lock_does_not_reconnect() -> None:
+    db, _, _ = _mock_db()
+
+    with patch("mcp_snowflake_server.db_client.sf_aio.connect", AsyncMock()) as connect:
+        async with db._connect_lock:
+            query_task = asyncio.create_task(db.execute_query("SELECT 1"))
+            await asyncio.sleep(0)  # let the query block on the lock, past the first guard
+            await db.aclose()
+
+        with pytest.raises(RuntimeError, match="closed"):
+            await asyncio.wait_for(query_task, timeout=5)
+        connect.assert_not_called()
 
 
 # ── _init_database ────────────────────────────────────────────────────────────
@@ -377,183 +522,106 @@ def test_close_swallows_errors_and_clears_session() -> None:
 @pytest.mark.parametrize("config", [{"warehouse": "MY_WH"}, {}])
 async def test_init_database_sets_session(config: dict[str, str]) -> None:
     db = SnowflakeDB(config)
-    mock_builder = MagicMock()
-    mock_builder.configs.return_value = mock_builder
-    mock_session = mock_builder.create.return_value
+    mock_conn = MagicMock()
 
-    with patch("mcp_snowflake_server.db_client.Session") as mock_session_cls:
-        mock_session_cls.builder = mock_builder
+    with patch(
+        "mcp_snowflake_server.db_client.sf_aio.connect", AsyncMock(return_value=mock_conn)
+    ) as connect:
         await db._init_database()
 
-    mock_builder.configs.assert_called_once_with({"client_session_keep_alive": True, **config})
-    mock_session.sql.assert_not_called()
-    assert db.session is mock_session
+    connect.assert_awaited_once_with(
+        client_session_keep_alive=True,
+        enable_server_session_keep_alive_auto_detection=False,
+        **config,
+    )
+    mock_conn.cursor.assert_not_called()
+    assert db.connection is mock_conn
 
 
 async def test_init_database_failure_keeps_old_session() -> None:
-    db, old = _mock_db()
-    with patch("mcp_snowflake_server.db_client.Session") as mock_session_cls:
-        mock_session_cls.builder.configs.return_value.create.side_effect = RuntimeError("no")
+    db, old, _ = _mock_db()
+    with patch(
+        "mcp_snowflake_server.db_client.sf_aio.connect",
+        AsyncMock(side_effect=RuntimeError("no")),
+    ):
         with pytest.raises(ValueError, match="Failed to connect"):
             await db._init_database()
     old.close.assert_not_called()
-    assert db.session is old
-
-
-async def test_init_database_closes_old_session_off_event_loop() -> None:
-    db, old = _mock_db()
-    new = MagicMock()
-    loop = asyncio.get_running_loop()
-    started = asyncio.Event()
-    release = threading.Event()
-    close_thread: list[int] = []
-
-    def close() -> None:
-        close_thread.append(threading.get_ident())
-        loop.call_soon_threadsafe(started.set)
-        release.wait(timeout=2)
-
-    old.close.side_effect = close
-    with patch("mcp_snowflake_server.db_client.Session") as session_cls:
-        session_cls.builder.configs.return_value.create.return_value = new
-        task = asyncio.create_task(db._init_database())
-        try:
-            await asyncio.wait_for(started.wait(), timeout=5)
-            assert close_thread[0] != threading.get_ident()
-            assert db.session is new
-            assert not task.done()
-        finally:
-            release.set()
-            await task
-
-    old.close.assert_called_once()
+    assert db.connection is old
 
 
 async def test_init_database_keeps_new_session_when_old_close_fails(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    db, old = _mock_db()
+    db, old, _ = _mock_db()
     old.close.side_effect = RuntimeError("close failed")
     new = MagicMock()
-    with patch("mcp_snowflake_server.db_client.Session") as session_cls:
-        session_cls.builder.configs.return_value.create.return_value = new
+    with patch("mcp_snowflake_server.db_client.sf_aio.connect", AsyncMock(return_value=new)):
         await db._init_database()
 
-    assert db.session is new
+    assert db.connection is new
     assert "Failed to close Snowflake session: close failed" in caplog.text
 
 
 async def test_stalled_old_session_close_does_not_block_reconnect(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    db, old = _mock_db()
-    old.connection.is_closed.return_value = True
-    release = threading.Event()
-    old.close.side_effect = lambda: release.wait(timeout=5)
+    db, old, _ = _mock_db()
+    old.is_closed.return_value = True
+    release = asyncio.Event()
+    old.close.side_effect = release.wait
     new = MagicMock()
     try:
         with (
-            patch("mcp_snowflake_server.db_client.Session") as session_cls,
+            patch("mcp_snowflake_server.db_client.sf_aio.connect", AsyncMock(return_value=new)),
             patch("mcp_snowflake_server.db_client._CLOSE_TIMEOUT_S", 0.05),
         ):
-            session_cls.builder.configs.return_value.create.return_value = new
             await asyncio.wait_for(db._ensure_session(), timeout=2)
 
-        assert db.session is new
+        assert db.connection is new
         assert not db._connect_lock.locked()
         assert "Timed out closing old Snowflake session" in caplog.text
     finally:
         release.set()
 
 
-@pytest.mark.parametrize("outcome", ["success", "connect_error", "close_error"])
 @pytest.mark.parametrize("reconnect", [False, True])
-async def test_cancelled_connection_cleans_up_late_result(
-    outcome: str, reconnect: bool, caplog: pytest.LogCaptureFixture
+async def test_cancelled_init_keeps_old_session_and_cancelled_reconnect_completes(
+    reconnect: bool,
 ) -> None:
-    db, old = _mock_db()
-    old.connection.expired = True
-    new = MagicMock()
-    if outcome == "close_error":
-        new.close.side_effect = RuntimeError("close failed")
-    loop = asyncio.get_running_loop()
+    db, old, _ = _mock_db()
+    old.expired = True
+    _, new, _ = _mock_db()
     started = asyncio.Event()
-    finished = asyncio.Event()
-    release = threading.Event()
-    to_thread = asyncio.to_thread
+    release = asyncio.Event()
 
-    def create() -> MagicMock:
-        loop.call_soon_threadsafe(started.set)
-        assert release.wait(timeout=5)
-        if outcome == "connect_error":
-            raise RuntimeError("login failed")
+    async def slow_connect(**_kwargs: object) -> MagicMock:
+        started.set()
+        await release.wait()
         return new
 
-    async def tracked_to_thread(func: Callable[[], object]) -> object:
-        def run() -> object:
-            try:
-                return func()
-            finally:
-                loop.call_soon_threadsafe(finished.set)
-
-        return await to_thread(run)
-
-    with (
-        patch("mcp_snowflake_server.db_client.Session") as session_cls,
-        patch("mcp_snowflake_server.db_client.asyncio.to_thread", tracked_to_thread),
-    ):
-        session_cls.builder.configs.return_value.create.side_effect = create
-        task = (
+    with patch("mcp_snowflake_server.db_client.sf_aio.connect", side_effect=slow_connect):
+        task: asyncio.Task[Any] = (
             asyncio.create_task(db.execute_query("SELECT 1"))
             if reconnect
             else db.start_init_connection()
         )
-        try:
-            await asyncio.wait_for(started.wait(), timeout=5)
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(task, timeout=5)
-            assert db.session is old
-            old.close.assert_not_called()
-            db.close()
-        finally:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5)
+        if reconnect:
             release.set()
-            await asyncio.wait_for(finished.wait(), timeout=5)
+            assert db.init_task is not None
+            await asyncio.wait_for(db.init_task, timeout=5)
+            assert db.connection is new
+            old.close.assert_awaited_once()
+        else:
+            assert db.connection is old
+            old.close.assert_not_called()
+        await db.aclose()
 
-    assert db.session is None
-    if outcome == "connect_error":
-        new.close.assert_not_called()
-        assert "login failed" in caplog.text
-    else:
-        new.close.assert_called_once()
-        if outcome == "close_error":
-            assert "close failed" in caplog.text
-
-
-def test_cancelled_connection_is_closed_during_loop_shutdown() -> None:
-    db = SnowflakeDB({})
-    new = MagicMock()
-    release = threading.Event()
-
-    async def main() -> None:
-        loop = asyncio.get_running_loop()
-        started = asyncio.Event()
-
-        def create() -> MagicMock:
-            loop.call_soon_threadsafe(started.set)
-            assert release.wait(timeout=5)
-            return new
-
-        with patch("mcp_snowflake_server.db_client.Session") as session_cls:
-            session_cls.builder.configs.return_value.create.side_effect = create
-            task = db.start_init_connection()
-            task.add_done_callback(lambda _: release.set())
-            await asyncio.wait_for(started.wait(), timeout=5)
-
-    asyncio.run(main())
-
-    new.close.assert_called_once()
-    assert db.session is None
+    assert db.connection is None
 
 
 # ── get_memo / add_insight ────────────────────────────────────────────────────
@@ -584,28 +652,25 @@ async def test_start_init_connection_sets_task(monkeypatch: pytest.MonkeyPatch) 
 
 
 async def test_execute_query_waits_for_pending_init_task(
-    patched_sql: dict, snowpark_session: object
+    fake_db: SnowflakeDB, patched_sql: dict
 ) -> None:
-    db = SnowflakeDB({})
-    db.session = snowpark_session
-
     done: list[bool] = []
 
     async def wait_then_mark() -> None:
         await asyncio.sleep(0)
         done.append(True)
 
-    db.init_task = asyncio.create_task(wait_then_mark())
+    fake_db.init_task = asyncio.create_task(wait_then_mark())
     patched_sql["SELECT 9"] = lambda s: s.create_dataframe([[9]], schema=["N"])
 
-    rows, _ = await db.execute_query("SELECT 9")
+    rows, _ = await fake_db.execute_query("SELECT 9")
     assert done
     assert rows == [{"N": 9}]
 
 
 async def test_cancelling_query_does_not_cancel_shared_initialization() -> None:
-    db, session = _mock_db()
-    session.sql.return_value.to_pandas.return_value = pd.DataFrame({"N": [1]})
+    db, _, cur = _mock_db()
+    cur.fetchall.return_value = [{"N": 1}]
     release = asyncio.Event()
 
     async def initialize() -> None:
@@ -632,7 +697,7 @@ async def test_cancelling_query_does_not_cancel_shared_initialization() -> None:
 
 
 async def test_explicit_init_cancellation_cancels_waiting_query() -> None:
-    db, _ = _mock_db()
+    db, _, _ = _mock_db()
     release = asyncio.Event()
 
     async def initialize() -> None:

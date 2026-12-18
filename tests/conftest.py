@@ -1,62 +1,100 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Sequence
+from datetime import datetime
 from decimal import Decimal
-from functools import partial
-from typing import Any
+from typing import Any, cast
 
-import pandas as pd
 import pytest
-from snowflake.snowpark import Session
+from snowflake.connector.aio import SnowflakeConnection
 
 from mcp_snowflake_server.db_client import SnowflakeDB
 
 
-def pytest_addoption(parser: pytest.Parser) -> None:
-    parser.addoption("--snowflake-session", action="store", default="local")
+def _col_name(col: str) -> str:
+    return col[1:-1] if col.startswith('"') and col.endswith('"') else col.upper()
 
 
-@pytest.fixture(scope="module")
-def snowpark_session(request: pytest.FixtureRequest) -> Generator[Session]:
-    """Real Snowpark session using local testing mode."""
-    if request.config.getoption("--snowflake-session") == "local":
-        with Session.builder.config("local_testing", True).create() as s:
-            yield s
-    else:
-        pytest.skip("live Snowflake not configured for unit tests")
+class _FakeCursor:
+    def __init__(self, conn: _FakeConnection) -> None:
+        self._conn = conn
+        self._rows: list[dict[str, Any]] = []
+        self._pos = 0
+
+    async def __aenter__(self) -> _FakeCursor:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        pass
+
+    async def execute(self, sql_string: str) -> _FakeCursor:
+        self._rows = self._conn._dispatch(sql_string)
+        self._pos = 0
+        return self
+
+    async def fetchall(self) -> list[dict[str, Any]]:
+        rows = self._rows[self._pos :]
+        self._pos = len(self._rows)
+        return rows
+
+    async def fetchmany(self, size: int = 1) -> list[dict[str, Any]]:
+        rows = self._rows[self._pos : self._pos + size]
+        self._pos += len(rows)
+        return rows
+
+
+class _FakeConnection:
+    def __init__(self) -> None:
+        self.expired = False
+        self._closed = False
+        self._routes: dict[str, Callable[[_FakeConnection], list[dict[str, Any]]]] = {}
+
+    def is_closed(self) -> bool:
+        return self._closed
+
+    async def close(self) -> None:
+        self._closed = True
+
+    def cursor(self, _cursor_class: object = None) -> _FakeCursor:
+        return _FakeCursor(self)
+
+    def create_dataframe(
+        self, rows: Sequence[Sequence[Any]], schema: Sequence[str]
+    ) -> list[dict[str, Any]]:
+        cols = [_col_name(c) for c in schema]
+        return [dict(zip(cols, row)) for row in rows]
+
+    def _dispatch(self, sql_string: str) -> list[dict[str, Any]]:
+        for needle, factory in self._routes.items():
+            if needle.upper() in sql_string.upper():
+                return factory(self)
+        raise RuntimeError(f"Unexpected SQL in local test: {sql_string!r}")
 
 
 @pytest.fixture
-def fake_db(snowpark_session: Session) -> SnowflakeDB:
-    """SnowflakeDB with a real local-testing Session injected."""
+def fake_connection() -> _FakeConnection:
+    return _FakeConnection()
+
+
+@pytest.fixture
+def fake_db(fake_connection: _FakeConnection) -> SnowflakeDB:
+    """SnowflakeDB with an in-memory fake connection injected."""
     db = SnowflakeDB({})
-    db.session = snowpark_session
+    db.connection = cast(SnowflakeConnection, fake_connection)
     return db
 
 
 @pytest.fixture
 def patched_sql(
-    snowpark_session: Session, monkeypatch: pytest.MonkeyPatch
-) -> dict[str, Callable[[Session], Any]]:
-    """
-    Route session.sql(query) to Snowpark DataFrames by keyword matching.
-    Usage: patched_sql["KEYWORD"] = lambda s: s.create_dataframe(...)
-    """
-    routes: dict[str, Callable[[Session], Any]] = {}
-
-    def mock_sql(session: Session, sql_string: str) -> Any:
-        for needle, factory in routes.items():
-            if needle.upper() in sql_string.upper():
-                return factory(session)
-        raise RuntimeError(f"Unexpected SQL in local test: {sql_string!r}")
-
-    monkeypatch.setattr(snowpark_session, "sql", partial(mock_sql, snowpark_session))
-    return routes
+    fake_connection: _FakeConnection,
+) -> dict[str, Callable[[_FakeConnection], list[dict[str, Any]]]]:
+    """Route cursor.execute(query) to row lists by keyword matching."""
+    return fake_connection._routes
 
 
 @pytest.fixture
 def sample_rows() -> list[dict[str, Any]]:
     return [
-        {"NAME": "MYDB", "VALUE": Decimal("3.14"), "TS": pd.Timestamp("2024-01-01")},
-        {"NAME": "OTHERDB", "VALUE": Decimal("0"), "TS": pd.NaT},
+        {"NAME": "MYDB", "VALUE": Decimal("3.14"), "TS": datetime(2024, 1, 1)},
+        {"NAME": "OTHERDB", "VALUE": Decimal("0"), "TS": None},
     ]

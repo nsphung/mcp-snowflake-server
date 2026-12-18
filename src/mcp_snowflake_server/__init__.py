@@ -4,7 +4,7 @@ import importlib.metadata
 import logging
 import os
 import tomllib
-from typing import Any, cast
+from typing import Any, cast, get_args, get_origin, get_type_hints
 
 import dotenv
 import snowflake.connector
@@ -41,11 +41,20 @@ def load_connection_from_toml(toml_file: str, connection_name: str) -> dict[str,
 
     # Look for the connection as a top-level section
     if connection_name in toml_data:
-        connection_config = toml_data[connection_name]
+        connection_config = cast(dict[str, Any], toml_data[connection_name])
     else:
         raise KeyError(f"Connection '{connection_name}' not found in TOML file")
 
-    return cast(dict[str, Any], connection_config)
+    if "private_key_file_pwd" in connection_config:
+        connection_config.setdefault(
+            "private_key_password", connection_config.pop("private_key_file_pwd")
+        )
+    if "cert_revocation_check_mode" in connection_config:
+        connection_config.setdefault(
+            "crl_check_mode", connection_config.pop("cert_revocation_check_mode")
+        )
+
+    return connection_config
 
 
 def _non_negative_int(value: str) -> int:
@@ -176,21 +185,33 @@ def parse_args() -> tuple[dict[str, Any], dict[str, Any]]:
     if args.private_key_file:
         connection_args["private_key_file"] = args.private_key_file
 
-    # Add private_key_file_pwd if provided
+    # Map legacy CLI flags to connector 5.x parameter names; canonical names win if both are set.
     if args.private_key_file_pwd:
-        connection_args["private_key_file_pwd"] = args.private_key_file_pwd
+        connection_args.setdefault("private_key_password", args.private_key_file_pwd)
+    if "cert_revocation_check_mode" in connection_args:
+        connection_args.setdefault(
+            "crl_check_mode", connection_args.pop("cert_revocation_check_mode")
+        )
 
     return server_args, connection_args
 
 
+_CONNECTION_CONFIG_HINTS: dict[str, Any] = {
+    k: v
+    for k, v in get_type_hints(snowflake.connector.ConnectionConfig).items()
+    if not k.startswith("_")
+}
+_BOOL_CONFIG_KEYS: frozenset[str] = frozenset(
+    k
+    for k, hint in _CONNECTION_CONFIG_HINTS.items()
+    if hint is bool or (get_origin(hint) is not None and bool in get_args(hint))
+)
+
+
 def _coerce_bool(key: str, value: str) -> Any:
     # The connector only warns on str and checks truthiness, so "false" would mean True.
-    _, types = snowflake.connector.connection.DEFAULT_CONFIGURATION.get(key, (None, ()))
     normalized = value.strip().lower()
-    if bool in (types if isinstance(types, tuple) else (types,)) and normalized in {
-        "true",
-        "false",
-    }:
+    if key in _BOOL_CONFIG_KEYS and normalized in {"true", "false"}:
         return normalized == "true"
     return value
 
@@ -199,23 +220,16 @@ def _connection_args_from_env() -> dict[str, Any]:
     """Build a connection-args dict from SNOWFLAKE_* environment variables."""
     args: dict[str, Any] = {
         k: _coerce_bool(k, value)
-        for k in snowflake.connector.connection.DEFAULT_CONFIGURATION
-        if (value := os.getenv("SNOWFLAKE_" + k.upper())) is not None
+        for k in _CONNECTION_CONFIG_HINTS
+        # Blank values are dropped: MCP clients send unset optional fields as "".
+        if (value := os.getenv("SNOWFLAKE_" + k.upper()))
     }
 
-    # Keys not in DEFAULT_CONFIGURATION that require explicit handling
-    _optional_extras = {
-        "private_key_file": "SNOWFLAKE_PRIVATE_KEY_FILE",
-        "private_key_file_pwd": "SNOWFLAKE_PRIVATE_KEY_FILE_PWD",
-        "oauth_client_id": "SNOWFLAKE_OAUTH_CLIENT_ID",
-        "oauth_client_secret": "SNOWFLAKE_OAUTH_CLIENT_SECRET",
-        "oauth_token_request_url": "SNOWFLAKE_OAUTH_TOKEN_REQUEST_URL",
-        "oauth_scope": "SNOWFLAKE_OAUTH_SCOPE",
-    }
-    for key, env_var in _optional_extras.items():
-        value = os.getenv(env_var)
-        if value:
-            args[key] = value
+    # Legacy env var aliases mapped to connector 5.x parameter names (new names win if both set).
+    if value := os.getenv("SNOWFLAKE_PRIVATE_KEY_FILE_PWD"):
+        args.setdefault("private_key_password", value)
+    if value := os.getenv("SNOWFLAKE_CERT_REVOCATION_CHECK_MODE"):
+        args.setdefault("crl_check_mode", value)
 
     return args
 
@@ -335,7 +349,8 @@ def main() -> None:
         # Use traditional configuration method
         connection_args = {**connection_args_from_env, **connection_args}
 
-    connection_args.setdefault("ocsp_fail_open", False)
+    # Fail closed on certificate revocation; connector 5.x defaults to DISABLED.
+    connection_args.setdefault("crl_check_mode", "ENABLED")
 
     _validate_connection_args(connection_args)
 
