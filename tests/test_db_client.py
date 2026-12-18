@@ -473,6 +473,49 @@ async def test_aclose_cancels_inflight_reconnect_and_closes_connection() -> None
             await asyncio.wait_for(query_task, timeout=5)
 
 
+async def test_aclose_blocks_queries_and_init_during_and_after_close() -> None:
+    db, conn, _ = _mock_db()
+    closing = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_close() -> None:
+        closing.set()
+        await release.wait()
+
+    conn.close.side_effect = slow_close
+
+    with patch("mcp_snowflake_server.db_client.sf_aio.connect", AsyncMock()) as connect:
+        close_task = asyncio.create_task(db.aclose())
+        await asyncio.wait_for(closing.wait(), timeout=5)
+
+        with pytest.raises(RuntimeError, match="closed"):
+            await db.execute_query("SELECT 1")
+        with pytest.raises(RuntimeError, match="closed"):
+            db.start_init_connection()
+
+        release.set()
+        await asyncio.wait_for(close_task, timeout=5)
+
+        assert db.connection is None
+        with pytest.raises(RuntimeError, match="closed"):
+            await db.execute_query("SELECT 1")
+        connect.assert_not_called()
+
+
+async def test_aclose_while_query_waits_on_connect_lock_does_not_reconnect() -> None:
+    db, _, _ = _mock_db()
+
+    with patch("mcp_snowflake_server.db_client.sf_aio.connect", AsyncMock()) as connect:
+        async with db._connect_lock:
+            query_task = asyncio.create_task(db.execute_query("SELECT 1"))
+            await asyncio.sleep(0)  # let the query block on the lock, past the first guard
+            await db.aclose()
+
+        with pytest.raises(RuntimeError, match="closed"):
+            await asyncio.wait_for(query_task, timeout=5)
+        connect.assert_not_called()
+
+
 # ── _init_database ────────────────────────────────────────────────────────────
 
 

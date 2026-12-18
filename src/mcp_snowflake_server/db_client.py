@@ -70,6 +70,7 @@ class SnowflakeDB:
         }
         self.connection: SnowflakeConnection | None = None
         self._connection_expired = False
+        self._closed = False
         self.insights: list[str] = []
         self.init_task: asyncio.Task[None] | None = None  # To store the task reference
         self._connect_lock = asyncio.Lock()
@@ -94,7 +95,7 @@ class SnowflakeDB:
                 logger.warning(f"Failed to close Snowflake session: {e}")
 
     async def aclose(self) -> None:
-        """Cancel any pending connect/reconnect and close the current connection, if any."""
+        self._closed = True
         if self.init_task and not self.init_task.done():
             self.init_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -113,10 +114,14 @@ class SnowflakeDB:
 
     def start_init_connection(self) -> asyncio.Task[None]:
         """Start database initialization in the background"""
+        if self._closed:
+            raise RuntimeError("SnowflakeDB is closed")
         self.init_task = asyncio.create_task(self._init_database())
         return self.init_task
 
     async def _ensure_session(self) -> None:
+        if self._closed:
+            raise RuntimeError("SnowflakeDB is closed")
         # If init_task exists and isn't done, wait for it to complete
         if self.init_task and not self.init_task.done():
             await asyncio.shield(self.init_task)
@@ -124,10 +129,14 @@ class SnowflakeDB:
         else:
             # Lock so concurrent callers reconnect once and never close each other's new connection.
             async with self._connect_lock:
+                if self._closed:
+                    raise RuntimeError("SnowflakeDB is closed")
                 if self.connection is None or self._session_is_dead():
                     # Shielded: a cancelled caller must not orphan a half-open connection (no __del__).
                     self.init_task = asyncio.create_task(self._init_database())
                     await asyncio.shield(self.init_task)
+        if self._closed:
+            raise RuntimeError("SnowflakeDB is closed")
 
     def _session_is_dead(self) -> bool:
         assert self.connection is not None
