@@ -502,6 +502,54 @@ async def test_aclose_blocks_queries_and_init_during_and_after_close() -> None:
         connect.assert_not_called()
 
 
+async def test_reconnect_finishing_after_aclose_is_discarded() -> None:
+    db, old, _ = _mock_db()
+    old.expired = True
+    _, late_conn, _ = _mock_db()
+    first_started = asyncio.Event()
+    second_started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def connect(**_kwargs: object) -> MagicMock:
+        if first_started.is_set():
+            second_started.set()
+            await asyncio.Future()
+        first_started.set()
+        await release.wait()
+        return late_conn
+
+    with patch("mcp_snowflake_server.db_client.sf_aio.connect", side_effect=connect):
+        async with db._connect_lock:
+            first = asyncio.create_task(db.execute_query("SELECT 1"))
+            second = asyncio.create_task(db.execute_query("SELECT 1"))
+            await asyncio.sleep(0)  # Queue both waiters before either sets init_task.
+
+        await asyncio.wait_for(first_started.wait(), timeout=5)
+        first_reconnect = db.init_task
+        assert first_reconnect is not None
+        try:
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            await asyncio.wait_for(second_started.wait(), timeout=5)
+            await db.aclose()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(second, timeout=5)
+
+            release.set()
+            await asyncio.wait_for(first_reconnect, timeout=5)
+
+            assert db.connection is None
+            late_conn.close.assert_awaited_once()
+            old.close.assert_awaited_once()
+        finally:
+            for task in (first, second, first_reconnect):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(first, second, first_reconnect, return_exceptions=True)
+            await db.aclose()
+
+
 async def test_aclose_while_query_waits_on_connect_lock_does_not_reconnect() -> None:
     db, _, _ = _mock_db()
 

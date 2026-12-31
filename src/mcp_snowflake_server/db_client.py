@@ -82,6 +82,9 @@ class SnowflakeDB:
             conn = await sf_aio.connect(**self.connection_config)
         except Exception as e:
             raise ValueError(f"Failed to connect to Snowflake database: {e}")
+        if self._closed:
+            await self._close_session(conn)
+            return
         old_conn = self.connection
         self.connection = conn
         self._connection_expired = False
@@ -105,6 +108,10 @@ class SnowflakeDB:
         conn = self.connection
         self.connection = None
         self._connection_expired = False
+        await self._close_session(conn)
+
+    @staticmethod
+    async def _close_session(conn: SnowflakeConnection) -> None:
         try:
             await asyncio.wait_for(conn.close(), _CLOSE_TIMEOUT_S)
         except TimeoutError:
