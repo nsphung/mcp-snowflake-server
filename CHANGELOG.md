@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.18.1](https://github.com/nsphung/mcp-snowflake-server/compare/v0.18.0...v0.18.1) (2027-01-02)
+
+
+### 🧹 Miscellaneous
+
+* **deps-dev:** bump types-pyyaml from 6.0.12.20261206 to 6.0.12.20261226 ([#206](https://github.com/nsphung/mcp-snowflake-server/issues/206)) ([e3030e7](https://github.com/nsphung/mcp-snowflake-server/commit/e3030e78b1bd3df631aa46093ec89eab64e19b09))
+* **deps:** bump the actions-minor group across 1 directory with 2 updates ([#213](https://github.com/nsphung/mcp-snowflake-server/issues/213)) ([d758af2](https://github.com/nsphung/mcp-snowflake-server/commit/d758af21aa76b564a7bc8827b2e857832a09e847))
+* **deps:** bump the actions-patch group across 1 directory with 4 updates ([#211](https://github.com/nsphung/mcp-snowflake-server/issues/211)) ([5ccb3da](https://github.com/nsphung/mcp-snowflake-server/commit/5ccb3daca6dac8a29f84d32c659db1811fb13033))
+* **deps:** bump the patch-updates group across 1 directory with 3 updates ([#210](https://github.com/nsphung/mcp-snowflake-server/issues/210)) ([87aa0ab](https://github.com/nsphung/mcp-snowflake-server/commit/87aa0ab8c192a80005620f40962ca3c8795a7f43))
+
 ## [0.18.0](https://github.com/nsphung/mcp-snowflake-server/compare/v0.17.0...v0.18.0) (2026-12-17)
 
 
