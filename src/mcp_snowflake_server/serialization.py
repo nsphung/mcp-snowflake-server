@@ -7,30 +7,40 @@ import json
 import math
 from datetime import date, time
 from decimal import Decimal
+from typing import TYPE_CHECKING
 
-import pandas as pd
 import yaml
+
+
+if TYPE_CHECKING:
+    from yaml import SafeDumper as _SafeDumper
+else:
+    try:
+        from yaml import CSafeDumper as _SafeDumper
+    except ImportError:  # pragma: no cover
+        from yaml import SafeDumper as _SafeDumper
+
+_PASSTHROUGH_TYPES = {str, int, bool, type(None)}
 
 
 def _serialize_value(obj: object) -> object:
     """Convert Snowflake-specific types to serializable values"""
-    if obj is pd.NaT:
+    if isinstance(obj, float) and math.isnan(obj):
         return None
-    elif isinstance(obj, (pd.Timestamp, date, time)):
+    if isinstance(obj, (date, time)):
         return obj.isoformat()
-    elif isinstance(obj, Decimal):
+    if isinstance(obj, Decimal):
         return float(obj)
-    elif isinstance(obj, float) and math.isnan(obj):
-        return None
-    elif isinstance(obj, (bytes, bytearray)):
+    if isinstance(obj, (bytes, bytearray)):
         # Snowflake's default BINARY_OUTPUT_FORMAT; round-trips via TO_BINARY(x, 'HEX').
         return obj.hex().upper()
-    else:
-        return obj
+    return obj
 
 
 def _clean(obj: object) -> object:
     # json.dumps writes floats itself (NaN -> invalid JSON), so convert leaves before dumping.
+    if type(obj) in _PASSTHROUGH_TYPES:
+        return obj
     if isinstance(obj, dict):
         return {k: _clean(v) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
@@ -42,7 +52,7 @@ def _clean(obj: object) -> object:
     return value
 
 
-def _yaml_representer(dumper: yaml.Dumper, data: object) -> yaml.Node:
+def _yaml_representer(dumper: _SafeDumper, data: object) -> yaml.Node:
     """YAML representer for Snowflake types"""
     serialized = _serialize_value(data)
 
@@ -59,19 +69,17 @@ def _yaml_representer(dumper: yaml.Dumper, data: object) -> yaml.Node:
 
 
 # Custom YAML dumper
-class SnowflakeDumper(yaml.SafeDumper):
+class SnowflakeDumper(_SafeDumper):
     pass
 
 
 # Register all Snowflake types with YAML
-SnowflakeDumper.add_representer(date, _yaml_representer)  # type: ignore[arg-type]
-SnowflakeDumper.add_representer(time, _yaml_representer)  # type: ignore[arg-type]
-SnowflakeDumper.add_representer(pd.Timestamp, _yaml_representer)  # type: ignore[arg-type]
-SnowflakeDumper.add_representer(type(pd.NaT), _yaml_representer)  # type: ignore[arg-type]
-SnowflakeDumper.add_representer(Decimal, _yaml_representer)  # type: ignore[arg-type]
-SnowflakeDumper.add_representer(float, _yaml_representer)  # type: ignore[arg-type]
-SnowflakeDumper.add_representer(bytes, _yaml_representer)  # type: ignore[arg-type]
-SnowflakeDumper.add_representer(bytearray, _yaml_representer)  # type: ignore[arg-type]
+SnowflakeDumper.add_representer(date, _yaml_representer)
+SnowflakeDumper.add_representer(time, _yaml_representer)
+SnowflakeDumper.add_representer(Decimal, _yaml_representer)
+SnowflakeDumper.add_representer(float, _yaml_representer)
+SnowflakeDumper.add_representer(bytes, _yaml_representer)
+SnowflakeDumper.add_representer(bytearray, _yaml_representer)
 
 
 # Public API

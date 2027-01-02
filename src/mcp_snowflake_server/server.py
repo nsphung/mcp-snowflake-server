@@ -1,3 +1,4 @@
+import asyncio
 import importlib.metadata
 import json
 import logging
@@ -5,13 +6,13 @@ import os
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 from functools import wraps
-from typing import cast
+from typing import Any, cast
 
-import jsonschema
+import jsonschema.validators
 import mcp.server.stdio
 from mcp import MCPError, types
 from mcp.server import Server, ServerRequestContext
-from pydantic import BaseModel
+from pydantic import BaseModel, PrivateAttr
 
 from .db_client import ConnectionConfig, QueryResult, SnowflakeDB, _validate_identifier
 from .serialization import to_json, to_yaml
@@ -24,6 +25,9 @@ type ResponseType = types.TextContent | types.ImageContent | types.EmbeddedResou
 FULLY_QUALIFIED_NAME_PARTS = 3
 
 DEFAULT_MAX_RESULT_BYTES = 8 * 1024 * 1024
+
+# SHOW silently drops rows past this count.
+_SHOW_ROW_LIMIT = 10_000
 
 logger = logging.getLogger("mcp_snowflake_server")
 
@@ -38,7 +42,8 @@ def handle_tool_errors[**P](
         try:
             return types.CallToolResult(content=list(await func(*args, **kwargs)))
         except Exception as e:
-            logger.exception("Error in %s", func.__name__)
+            # wrapper.__name__ is func's name via @wraps; ty rejects __name__ on a Callable.
+            logger.exception("Error in %s", wrapper.__name__)
             return types.CallToolResult(
                 content=[types.TextContent(type="text", text=f"Error: {str(e)}")],
                 is_error=True,
@@ -53,6 +58,14 @@ class Tool(BaseModel):
     input_schema: dict[str, object]
     handler: Callable[..., Awaitable[list[ResponseType]]]
     tags: list[str] = []
+    _validator: Any = PrivateAttr(default=None)
+
+    def validate_arguments(self, arguments: dict[str, str] | None) -> None:
+        if self._validator is None:
+            validator_cls = jsonschema.validators.validator_for(self.input_schema)
+            validator_cls.check_schema(self.input_schema)
+            self._validator = validator_cls(self.input_schema)
+        self._validator.validate(arguments or {})
 
 
 async def _fetch_data(
@@ -68,6 +81,12 @@ async def _fetch_data(
     if max_bytes is not None and not exclude_json_results:
         max_bytes //= 2
     return await db.execute_bounded_query(query, max_rows=max_rows, max_bytes=max_bytes)
+
+
+def _show_notice(result: QueryResult) -> str | None:
+    if result.notice or len(result.rows) < _SHOW_ROW_LIMIT:
+        return result.notice
+    return f"SHOW returns at most {_SHOW_ROW_LIMIT} rows; more may exist and are not listed."
 
 
 def _data_response(
@@ -100,7 +119,9 @@ async def handle_list_databases(
     max_rows: int | None = None,
     max_result_bytes: int | None = None,
 ) -> list[ResponseType]:
-    query = "SELECT DATABASE_NAME FROM INFORMATION_SCHEMA.DATABASES"
+    query = (
+        f'SHOW TERSE DATABASES LIMIT {_SHOW_ROW_LIMIT} ->> SELECT "name" AS DATABASE_NAME FROM $1'
+    )
     result = await _fetch_data(
         db,
         query,
@@ -129,7 +150,7 @@ async def handle_list_databases(
         "data_id": data_id,
         "data": data,
     }
-    return _data_response(output, result.notice, exclude_json_results)
+    return _data_response(output, _show_notice(result), exclude_json_results)
 
 
 async def handle_list_schemas(
@@ -145,7 +166,10 @@ async def handle_list_schemas(
         raise ValueError("Missing required 'database' parameter")
 
     database = _validate_identifier(arguments["database"], "database")
-    query = f"SELECT SCHEMA_NAME FROM {database}.INFORMATION_SCHEMA.SCHEMATA"
+    query = (
+        f'SHOW TERSE SCHEMAS IN DATABASE "{database}" LIMIT {_SHOW_ROW_LIMIT}'
+        ' ->> SELECT "name" AS SCHEMA_NAME FROM $1'
+    )
     result = await _fetch_data(
         db,
         query,
@@ -175,7 +199,7 @@ async def handle_list_schemas(
         "database": database,
         "data": data,
     }
-    return _data_response(output, result.notice, exclude_json_results)
+    return _data_response(output, _show_notice(result), exclude_json_results)
 
 
 async def handle_list_tables(
@@ -193,11 +217,10 @@ async def handle_list_tables(
     database = _validate_identifier(arguments["database"], "database")
     schema = _validate_identifier(arguments["schema"], "schema")
 
-    query = f"""
-        SELECT table_catalog, table_schema, table_name, comment
-        FROM {database}.information_schema.tables
-        WHERE table_schema = '{schema}'
-    """
+    # SHOW OBJECTS includes both tables and views, matching INFORMATION_SCHEMA.TABLES.
+    query = f"""SHOW OBJECTS IN SCHEMA "{database}"."{schema}"
+        ->> SELECT "database_name" AS TABLE_CATALOG, "schema_name" AS TABLE_SCHEMA,
+            "name" AS TABLE_NAME, NULLIF("comment", '') AS COMMENT FROM $1"""
     result = await _fetch_data(
         db,
         query,
@@ -228,7 +251,7 @@ async def handle_list_tables(
         "schema": schema,
         "data": data,
     }
-    return _data_response(output, result.notice, exclude_json_results)
+    return _data_response(output, _show_notice(result), exclude_json_results)
 
 
 async def handle_describe_table(
@@ -253,11 +276,13 @@ async def handle_describe_table(
     schema_name = _validate_identifier(split_identifier[1], "schema")
     table_name = _validate_identifier(split_identifier[2], "table")
 
-    query = f"""
-        SELECT column_name, column_default, is_nullable, data_type, comment
-        FROM {database_name}.information_schema.columns
-        WHERE table_schema = '{schema_name}' AND table_name = '{table_name}'
-    """
+    # Quoted so reserved words (e.g. SELECT) parse; DATA_TYPE matches INFORMATION_SCHEMA (NUMBER, TEXT).
+    query = f"""DESCRIBE TABLE "{database_name}"."{schema_name}"."{table_name}"
+        ->> SELECT "name" AS COLUMN_NAME, "default" AS COLUMN_DEFAULT,
+            IFF("null?" = 'Y', 'YES', 'NO') AS IS_NULLABLE,
+            IFF(SPLIT_PART("type", '(', 1) = 'VARCHAR', 'TEXT', SPLIT_PART("type", '(', 1))
+                AS DATA_TYPE,
+            NULLIF("comment", '') AS COMMENT FROM $1"""
     result = await _fetch_data(
         db,
         query,
@@ -369,30 +394,45 @@ async def prefetch_tables(db: SnowflakeDB, credentials: ConnectionConfig) -> dic
         logger.info("Prefetching table descriptions")
         db_name = _validate_identifier(str(credentials["database"]), "database")
         schema_name = _validate_identifier(str(credentials["schema"]), "schema")
-        table_results, data_id = await db.execute_query(
-            f"""SELECT table_name, comment
-                FROM {db_name}.information_schema.tables
-                WHERE table_schema = '{schema_name}'"""
-        )
-
-        column_results, data_id = await db.execute_query(
-            f"""SELECT table_name, column_name, data_type, comment
-                FROM {db_name}.information_schema.columns
-                WHERE table_schema = '{schema_name}'"""
-        )
+        # INFORMATION_SCHEMA for both: SHOW OBJECTS caps at 10k rows and would orphan column rows.
+        queries = [
+            asyncio.ensure_future(
+                db.execute_query(
+                    f"""SELECT table_name, comment
+                        FROM "{db_name}".information_schema.tables
+                        WHERE table_schema = '{schema_name}'"""
+                )
+            ),
+            asyncio.ensure_future(
+                db.execute_query(
+                    f"""SELECT table_name, column_name, data_type, comment
+                        FROM "{db_name}".information_schema.columns
+                        WHERE table_schema = '{schema_name}'"""
+                )
+            ),
+        ]
+        try:
+            (table_results, _), (column_results, _) = await asyncio.gather(*queries)
+        except BaseException:
+            # Don't let the caller close the connection while a sibling still holds a cursor.
+            for task in queries:
+                task.cancel()
+            await asyncio.gather(*queries, return_exceptions=True)
+            raise
 
         tables_brief: dict[str, object] = {}
         for row in table_results:
             tables_brief[str(row["TABLE_NAME"])] = cast(dict[str, object], {**row, "COLUMNS": {}})
 
         for row in column_results:
+            # The two queries aren't one snapshot; skip columns of tables created in between.
+            if (table_entry := tables_brief.get(str(row["TABLE_NAME"]))) is None:
+                continue
             row_without_table_name: dict[str, object] = {
                 k: v for k, v in row.items() if k != "TABLE_NAME"
             }
-            table_entry = cast(dict[str, object], tables_brief[str(row["TABLE_NAME"])])
-            cast(dict[str, object], table_entry["COLUMNS"])[str(row["COLUMN_NAME"])] = (
-                row_without_table_name
-            )
+            columns = cast(dict[str, object], cast(dict[str, object], table_entry)["COLUMNS"])
+            columns[str(row["COLUMN_NAME"])] = row_without_table_name
 
         return tables_brief
 
@@ -500,7 +540,7 @@ async def _dispatch_tool_call(
         raise ValueError(f"Unknown tool: {name}")
     # mcp v2 low-level Server no longer validates arguments against input_schema
     try:
-        jsonschema.validate(arguments or {}, tool.input_schema)
+        tool.validate_arguments(arguments)
     except jsonschema.ValidationError as e:
         raise ValueError(f"Invalid arguments: {e.message}") from e
     handler = tool.handler
@@ -775,7 +815,7 @@ async def main(
     logger.info("Allowed tools: %s", [tool.name for tool in allowed_tools])
 
     db = SnowflakeDB(_connection_args)
-    init_task = db.start_init_connection()
+    db.start_init_connection()
     try:
         tables_info = (await prefetch_tables(db, _connection_args)) if prefetch else {}
 
@@ -797,9 +837,7 @@ async def main(
             logger.info("Server running with stdio transport")
             await server.run(read_stream, write_stream, server.create_initialization_options())
     finally:
-        # No-op once connected; stops a queued connect from opening a session after close().
-        init_task.cancel()
-        db.close()
+        await db.aclose()
 
 
 # ruff: enable[PLR0917]
